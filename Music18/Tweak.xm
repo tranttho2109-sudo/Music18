@@ -6,8 +6,8 @@
 #import <objc/message.h>
 
 // ============================================================================
-// Music18 v2.3.0 — iOS 18 Apple Music Dark Mode + 60 FPS Fluid Morph + Full UI
-// - GPU-rasterized 60 FPS Mini Player <-> Now Playing expand & collapse (0.23s)
+// Music18 v2.3.1 — iOS 18 Apple Music Dark Mode + 60 FPS Fluid Morph + Full UI
+// - Instant-response, graceful 0.36s/0.35s 60 FPS GPU-rasterized Mini <-> Now Playing
 // - Global artwork & vImage blur pre-warm cache (0ms pop-in when opening player)
 // - Complete Dark Mode UI: UIToolbar, UISegmentedControl, tableFooterView,
 //   Search scope/no-results, Thêm sub-screens, grouped cells & modern chevrons.
@@ -42,7 +42,7 @@ static void GMFluidAnimate(NSTimeInterval duration,
                            void (^completion)(BOOL finished)) {
     [CATransaction begin];
     [CATransaction setAnimationTimingFunction:
-        [CAMediaTimingFunction functionWithControlPoints:0.20f :0.96f :0.30f :1.0f]];
+        [CAMediaTimingFunction functionWithControlPoints:0.22f :1.0f :0.36f :1.0f]];
     [UIView animateWithDuration:duration
                           delay:0.0
                         options:(UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionBeginFromCurrentState)
@@ -1752,7 +1752,7 @@ static NSArray *GMParseLyricsString(NSString *raw, BOOL *outIsSynced) {
                                                        CGAffineTransformMakeTranslation(0.0f, dy));
     self.sheetView.alpha = 0.25f;
 
-    // Run snappy fluid expand (0.23s) on next runloop turn after UIKit's non-animated push finishes
+    // Run instant-response, graceful 0.36s expand on next runloop turn after UIKit push finishes
     __weak GlassMusic6View *weakSelf = self;
     dispatch_async(dispatch_get_main_queue(), ^{
         GlassMusic6View *ss = weakSelf;
@@ -1760,7 +1760,7 @@ static NSArray *GMParseLyricsString(NSString *raw, BOOL *outIsSynced) {
 
         BOOL prevEnabled = [UIView areAnimationsEnabled];
         [UIView setAnimationsEnabled:YES];
-        GMFluidAnimate(0.23, ^{
+        GMFluidAnimate(0.36, ^{
             ss.sheetView.transform = CGAffineTransformIdentity;
             ss.sheetView.alpha = 1.0f;
             ss.dockPillView.alpha = 0.0f;
@@ -2327,7 +2327,7 @@ static NSArray *GMParseLyricsString(NSString *raw, BOOL *outIsSynced) {
             [self dismissToMiniPlayerWithVelocity:vel.y];
         } else {
             __weak GlassMusic6View *weakSelf = self;
-            GMFluidAnimate(0.24, ^{
+            GMFluidAnimate(0.30, ^{
                 self.sheetView.transform = CGAffineTransformIdentity;
                 self.sheetView.alpha = 1.0f;
                 self.backdropImageView.transform = CGAffineTransformMakeScale(0.94f, 0.94f);
@@ -2419,9 +2419,9 @@ static NSArray *GMParseLyricsString(NSString *raw, BOOL *outIsSynced) {
     CGFloat h = (self.bounds.size.height > 100.0f) ? self.bounds.size.height : 460.0f;
     CGFloat targetDY = CGRectGetMidY(dockRect) - (h * 0.5f);
 
-    // Velocity-matched duration: fast flick feels snappy (0.18s), gentle release glides smoothly (0.24s)
+    // Graceful velocity-matched duration: fast flick glides (0.26-0.34s), tap/gentle release glides smoothly (0.35s)
     CGFloat rem = MAX(40.0f, fabsf((float)(targetDY - self.sheetView.transform.ty)));
-    NSTimeInterval dur = (velY > 400.0f) ? MAX(0.18, MIN(0.24, (double)(rem / velY) * 1.15)) : 0.24;
+    NSTimeInterval dur = (velY > 450.0f) ? MAX(0.26, MIN(0.34, (double)(rem / velY) * 1.35)) : 0.35;
 
     __weak GlassMusic6View *weakSelf = self;
     GMFluidAnimate(dur, ^{
