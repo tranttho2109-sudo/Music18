@@ -42,7 +42,7 @@ static void GMFluidAnimate(NSTimeInterval duration,
                            void (^completion)(BOOL finished)) {
     [CATransaction begin];
     [CATransaction setAnimationTimingFunction:
-        [CAMediaTimingFunction functionWithControlPoints:0.22f :1.0f :0.36f :1.0f]];
+        [CAMediaTimingFunction functionWithControlPoints:0.25f :0.90f :0.35f :1.0f]];
     [UIView animateWithDuration:duration
                           delay:0.0
                         options:(UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionBeginFromCurrentState)
@@ -1760,7 +1760,7 @@ static NSArray *GMParseLyricsString(NSString *raw, BOOL *outIsSynced) {
 
         BOOL prevEnabled = [UIView areAnimationsEnabled];
         [UIView setAnimationsEnabled:YES];
-        GMFluidAnimate(0.36, ^{
+        GMFluidAnimate(0.46, ^{
             ss.sheetView.transform = CGAffineTransformIdentity;
             ss.sheetView.alpha = 1.0f;
             ss.dockPillView.alpha = 0.0f;
@@ -2327,7 +2327,7 @@ static NSArray *GMParseLyricsString(NSString *raw, BOOL *outIsSynced) {
             [self dismissToMiniPlayerWithVelocity:vel.y];
         } else {
             __weak GlassMusic6View *weakSelf = self;
-            GMFluidAnimate(0.30, ^{
+            GMFluidAnimate(0.38, ^{
                 self.sheetView.transform = CGAffineTransformIdentity;
                 self.sheetView.alpha = 1.0f;
                 self.backdropImageView.transform = CGAffineTransformMakeScale(0.94f, 0.94f);
@@ -2419,9 +2419,9 @@ static NSArray *GMParseLyricsString(NSString *raw, BOOL *outIsSynced) {
     CGFloat h = (self.bounds.size.height > 100.0f) ? self.bounds.size.height : 460.0f;
     CGFloat targetDY = CGRectGetMidY(dockRect) - (h * 0.5f);
 
-    // Graceful velocity-matched duration: fast flick glides (0.26-0.34s), tap/gentle release glides smoothly (0.35s)
+    // Silky, unhurried velocity-matched duration matching LockMusic18 feel: flick (0.36-0.44s), tap/gentle release (0.46s)
     CGFloat rem = MAX(40.0f, fabsf((float)(targetDY - self.sheetView.transform.ty)));
-    NSTimeInterval dur = (velY > 450.0f) ? MAX(0.26, MIN(0.34, (double)(rem / velY) * 1.35)) : 0.35;
+    NSTimeInterval dur = (velY > 450.0f) ? MAX(0.36, MIN(0.44, (double)(rem / velY) * 1.55)) : 0.46;
 
     __weak GlassMusic6View *weakSelf = self;
     GMFluidAnimate(dur, ^{
