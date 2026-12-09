@@ -4090,7 +4090,8 @@ static BOOL GMIsNativeEditControl(UIView *v) {
 static BOOL GMViewEffectivelyVisible(UIView *v, UIView *stopAt) {
     UIView *p = v;
     while (p && p != stopAt) {
-        if (p.hidden || p.alpha < 0.05f) return NO;
+        // Đã bỏ điều kiện p.alpha < 0.05f để bắt được nút ngay từ lúc nó bắt đầu fade-in
+        if (p.hidden) return NO;
         p = p.superview;
     }
     return YES;
@@ -4691,8 +4692,19 @@ static void GMStyleSearchBarRecursive(UIView *root) {
             trackRow = (GlassAlbumTrackRowView *)[self viewWithTag:kGlassAlbumTrackTag];
         } else {
             GMDarkenCellSeparators(self);
+            // Áp dụng giao diện thanh nút bấm ngay khi là cell tiêu đề của Playlist
+            GMApplyButtonStripToCell(self);
         }
     }
+
+    // Block này giúp bắt lại UI một lần nữa để đề phòng iOS delay thêm nút vào sau 1 frame
+    __weak IUMediaTableCell *weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        IUMediaTableCell *strongSelf = weakSelf;
+        if (strongSelf && !GMGetConfigFromCell(strongSelf)) {
+            GMApplyButtonStripToCell(strongSelf);
+        }
+    });
 
     if (songRow && !songRow.hidden) {
         if (!CGRectEqualToRect(songRow.frame, GMCellContentRect(self))) songRow.frame = GMCellContentRect(self);
@@ -5633,8 +5645,18 @@ static void GMStyleStandardTableCell(UITableViewCell *cell) {
     static Class sMediaCellCls = Nil;
     if (!sMediaCellCls) sMediaCellCls = NSClassFromString(@"IUMediaTableCell");
     if (sMediaCellCls && [self isKindOfClass:sMediaCellCls]) return;
+    
     GMStyleStandardTableCell(self);
     GMDarkenCellSeparators(self);
+
+    // Bắt và che các nút "Sửa/Xóa" sinh ra trễ cho các TableCell thường
+    __weak UITableViewCell *weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UITableViewCell *strongSelf = weakSelf;
+        if (strongSelf && !(strongSelf.textLabel && strongSelf.textLabel.text.length > 0)) {
+            GMApplyButtonStripToCell(strongSelf);
+        }
+    });
 }
 
 %end
