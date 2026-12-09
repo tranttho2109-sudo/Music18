@@ -6,7 +6,7 @@
 #import <objc/message.h>
 
 // ============================================================================
-// Music18 v2.3.1 — iOS 18 Apple Music Dark Mode + 60 FPS Fluid Morph + Full UI
+// Music18 v2.3.3 — iOS 18 Apple Music Dark Mode + 60 FPS Fluid Morph + Full UI
 // - Instant-response, graceful 0.36s/0.35s 60 FPS GPU-rasterized Mini <-> Now Playing
 // - Global artwork & vImage blur pre-warm cache (0ms pop-in when opening player)
 // - Complete Dark Mode UI: UIToolbar, UISegmentedControl, tableFooterView,
@@ -31,6 +31,7 @@ static const NSInteger kGlassAlbumHdrBgTag  = 260615;
 static const NSInteger kGlassCustomizeBgTag = 260616;
 static const NSInteger kGlassScrollbarTag   = 260617;
 static const NSInteger kGlassChevronTag     = 260618;
+static const NSInteger kGlassBtnStripTag    = 260619;
 
 // Shared Now Playing artwork & blur cache (pre-warmed by Mini Player for 0ms expand!)
 static void *gCachedNPItemPtr = NULL;
@@ -4063,6 +4064,179 @@ static void GMEnsureCellEdgeMasks(UITableViewCell *cell, BOOL show) {
     [cell bringSubviewToFront:botM];
 }
 
+// ============================================================================
+// Edit-mode aware row frame + dark button strip (Sửa / Xóa hết / Xóa DS / Xong)
+// ============================================================================
+static CGRect GMCellContentRect(UITableViewCell *cell) {
+    CGRect b = cell.bounds;
+    if (cell.editing || cell.showingDeleteConfirmation) {
+        CGRect cf = cell.contentView.frame;
+        if (cf.size.width >= 60.0f && cf.size.height >= 20.0f) {
+            return CGRectMake(cf.origin.x, 0.0f, cf.size.width, b.size.height);
+        }
+    }
+    return b;
+}
+
+static BOOL GMIsNativeEditControl(UIView *v) {
+    NSString *c = NSStringFromClass([v class]);
+    if (!c) return NO;
+    return ([c rangeOfString:@"EditControl"].location != NSNotFound ||
+            [c rangeOfString:@"DeleteConfirmation"].location != NSNotFound ||
+            [c rangeOfString:@"ReorderControl"].location != NSNotFound ||
+            [c hasPrefix:@"Glass"]);
+}
+
+static BOOL GMViewEffectivelyVisible(UIView *v, UIView *stopAt) {
+    UIView *p = v;
+    while (p && p != stopAt) {
+        if (p.hidden || p.alpha < 0.05f) return NO;
+        p = p.superview;
+    }
+    return YES;
+}
+
+static NSString *GMLegacyButtonTitle(UIButton *b) {
+    NSString *t = [b titleForState:UIControlStateNormal];
+    if (t.length == 0 && b.titleLabel.text.length > 0) t = b.titleLabel.text;
+    return t;
+}
+
+static void GMCollectLegacyButtons(UIView *root, UIView *cell, NSMutableArray *out, int depth) {
+    if (!root || depth > 5) return;
+    for (UIView *sub in root.subviews) {
+        if (sub.tag == kGlassBtnStripTag || sub.tag == kGlassSongRowTag || sub.tag == kGlassPlayShuffleTag ||
+            sub.tag == kGlassSimpleRowTag || sub.tag == kGlassAlbumTrackTag ||
+            sub.tag == kGlassEdgeMaskTopTag || sub.tag == kGlassEdgeMaskBotTag) continue;
+        if (GMIsNativeEditControl(sub)) continue;
+        if ([sub isKindOfClass:[UIButton class]]) {
+            UIButton *b = (UIButton *)sub;
+            NSString *t = GMLegacyButtonTitle(b);
+            if (t.length > 0 && b.bounds.size.width > 20.0f && GMViewEffectivelyVisible(b, cell)) {
+                [out addObject:b];
+            }
+            continue;
+        }
+        GMCollectLegacyButtons(sub, cell, out, depth + 1);
+    }
+}
+
+@interface GlassButtonStripView : UIView
+@property (nonatomic, strong) NSMutableArray *pills;
+@property (nonatomic, strong) NSMutableArray *sources;
+- (void)updateWithButtons:(NSArray *)buttons;
+@end
+
+@implementation GlassButtonStripView
+
+- (id)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.tag = kGlassBtnStripTag;
+        self.opaque = YES;
+        self.backgroundColor = [UIColor blackColor];
+        self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        self.pills = [NSMutableArray array];
+        self.sources = [NSMutableArray array];
+    }
+    return self;
+}
+
+- (void)updateWithButtons:(NSArray *)buttons {
+    BOOL same = (buttons.count == self.sources.count);
+    if (same) {
+        for (NSUInteger i = 0; i < buttons.count; i++) {
+            if ([buttons objectAtIndex:i] != [self.sources objectAtIndex:i]) { same = NO; break; }
+        }
+    }
+    if (!same) {
+        for (UIButton *old in self.pills) [old removeFromSuperview];
+        [self.pills removeAllObjects];
+        [self.sources removeAllObjects];
+        [self.sources addObjectsFromArray:buttons];
+        UIImage *norm = GMRoundedFieldImage(GMDarkSurfaceColor(), 34.0f, 9.0f);
+        UIImage *hi = GMRoundedFieldImage([UIColor colorWithRed:0.20f green:0.20f blue:0.22f alpha:1.0f], 34.0f, 9.0f);
+        for (NSUInteger i = 0; i < buttons.count; i++) {
+            UIButton *pill = [UIButton buttonWithType:UIButtonTypeCustom];
+            pill.tag = (NSInteger)i;
+            pill.titleLabel.font = [UIFont fontWithName:@"HelveticaNeue-Bold" size:14.5f];
+            pill.titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+            [pill setBackgroundImage:norm forState:UIControlStateNormal];
+            [pill setBackgroundImage:hi forState:UIControlStateHighlighted];
+            [pill setTitleColor:GMAppleMusicRed() forState:UIControlStateNormal];
+            [pill setTitleColor:[UIColor colorWithRed:0.98f green:0.14f blue:0.24f alpha:0.55f] forState:UIControlStateHighlighted];
+            [pill setTitleColor:[UIColor colorWithRed:0.98f green:0.14f blue:0.24f alpha:0.40f] forState:UIControlStateDisabled];
+            [pill addTarget:self action:@selector(onPillTapped:) forControlEvents:UIControlEventTouchUpInside];
+            [self addSubview:pill];
+            [self.pills addObject:pill];
+        }
+        [self setNeedsLayout];
+    }
+    for (NSUInteger i = 0; i < self.pills.count && i < self.sources.count; i++) {
+        UIButton *pill = [self.pills objectAtIndex:i];
+        UIButton *src = [self.sources objectAtIndex:i];
+        NSString *t = GMLegacyButtonTitle(src);
+        if (![[pill titleForState:UIControlStateNormal] isEqualToString:t]) {
+            [pill setTitle:t forState:UIControlStateNormal];
+        }
+        if (pill.enabled != src.enabled) pill.enabled = src.enabled;
+    }
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    NSUInteger n = self.pills.count;
+    if (n == 0) return;
+    CGFloat w = self.bounds.size.width;
+    CGFloat h = self.bounds.size.height;
+    CGFloat padX = 12.0f;
+    CGFloat gap = 10.0f;
+    CGFloat pillW = floorf((float)((w - padX * 2.0f - gap * (CGFloat)(n - 1)) / (CGFloat)n));
+    CGFloat pillH = MIN(36.0f, MAX(28.0f, h - 10.0f));
+    CGFloat y = floorf((float)((h - pillH) * 0.5f));
+    for (NSUInteger i = 0; i < n; i++) {
+        UIButton *pill = [self.pills objectAtIndex:i];
+        CGRect f = CGRectMake(padX + (CGFloat)i * (pillW + gap), y, pillW, pillH);
+        if (!CGRectEqualToRect(pill.frame, f)) pill.frame = f;
+    }
+}
+
+- (void)onPillTapped:(UIButton *)pill {
+    NSUInteger idx = (NSUInteger)pill.tag;
+    if (idx < self.sources.count) {
+        UIButton *src = [self.sources objectAtIndex:idx];
+        [src sendActionsForControlEvents:UIControlEventTouchUpInside];
+    }
+}
+
+@end
+
+static BOOL GMApplyButtonStripToCell(UITableViewCell *cell) {
+    NSMutableArray *btns = [NSMutableArray array];
+    GMCollectLegacyButtons(cell, cell, btns, 0);
+    GlassButtonStripView *strip = (GlassButtonStripView *)[cell viewWithTag:kGlassBtnStripTag];
+    if (btns.count == 0) {
+        if (strip && !strip.hidden) strip.hidden = YES;
+        return NO;
+    }
+    [btns sortUsingComparator:^NSComparisonResult(id a, id b) {
+        CGFloat ax = [cell convertPoint:CGPointZero fromView:(UIView *)a].x;
+        CGFloat bx = [cell convertPoint:CGPointZero fromView:(UIView *)b].x;
+        if (ax < bx) return NSOrderedAscending;
+        if (ax > bx) return NSOrderedDescending;
+        return NSOrderedSame;
+    }];
+    if (!strip) {
+        strip = [[GlassButtonStripView alloc] initWithFrame:cell.bounds];
+        [cell addSubview:strip];
+    }
+    if (strip.hidden) strip.hidden = NO;
+    if (!CGRectEqualToRect(strip.frame, cell.bounds)) strip.frame = cell.bounds;
+    [strip updateWithButtons:btns];
+    if ([cell.subviews lastObject] != strip) [cell bringSubviewToFront:strip];
+    return YES;
+}
+
 static UIImage *GMIconForTitle(NSString *title) {
     if (!title) return nil;
     static UIImage *sPlus = nil;
@@ -4138,16 +4312,20 @@ static void GMUpdateMediaCell(IUMediaTableCell *cell, id config) {
     GlassSimpleRowView *simpleRow = (GlassSimpleRowView *)[cell viewWithTag:kGlassSimpleRowTag];
     GlassAlbumTrackRowView *trackRow = (GlassAlbumTrackRowView *)[cell viewWithTag:kGlassAlbumTrackTag];
 
-    // If cell is currently in native edit/delete mode, reveal legacy UI cleanly with dark edge masks
-    if (!config || cell.editing || cell.showingDeleteConfirmation) {
+    // No configuration yet -> reveal legacy UI cleanly with dark edge masks.
+    // (Edit / swipe-delete mode now keeps the dark glass rows, shifted to the cell content rect.)
+    if (!config) {
         if (songRow) songRow.hidden = YES;
         if (psRow) psRow.hidden = YES;
         if (simpleRow) simpleRow.hidden = YES;
         if (trackRow) trackRow.hidden = YES;
         GMHideLegacyMediaContentInCell(cell, NO);
         GMEnsureCellEdgeMasks(cell, YES);
+        GMApplyButtonStripToCell(cell);
         return;
     }
+    GlassButtonStripView *oldStrip = (GlassButtonStripView *)[cell viewWithTag:kGlassBtnStripTag];
+    if (oldStrip && !oldStrip.hidden) oldStrip.hidden = YES;
 
     NSString *clsName = NSStringFromClass([config class]);
     Class songCfgCls = NSClassFromString(@"IUSongCellConfiguration");
@@ -4171,11 +4349,11 @@ static void GMUpdateMediaCell(IUMediaTableCell *cell, id config) {
             if (trackRow) trackRow.hidden = YES;
             GMEnsureCellEdgeMasks(cell, NO);
             if (!songRow) {
-                songRow = [[GlassSongRowView alloc] initWithFrame:cell.bounds];
+                songRow = [[GlassSongRowView alloc] initWithFrame:GMCellContentRect(cell)];
                 [cell addSubview:songRow];
             }
             songRow.hidden = NO;
-            if (!CGRectEqualToRect(songRow.frame, cell.bounds)) songRow.frame = cell.bounds;
+            if (!CGRectEqualToRect(songRow.frame, GMCellContentRect(cell))) songRow.frame = GMCellContentRect(cell);
             if ([cell.subviews lastObject] != songRow) [cell bringSubviewToFront:songRow];
             GMHideLegacyMediaContentInCell(cell, YES);
             [songRow configureWithMediaItem:mediaItem isAlbum:isAlbumCfg fallbackTitle:lbl0 fallbackSubtitle:lbl1];
@@ -4196,11 +4374,11 @@ static void GMUpdateMediaCell(IUMediaTableCell *cell, id config) {
             if (simpleRow) simpleRow.hidden = YES;
             GMEnsureCellEdgeMasks(cell, NO);
             if (!trackRow) {
-                trackRow = [[GlassAlbumTrackRowView alloc] initWithFrame:cell.bounds];
+                trackRow = [[GlassAlbumTrackRowView alloc] initWithFrame:GMCellContentRect(cell)];
                 [cell addSubview:trackRow];
             }
             trackRow.hidden = NO;
-            if (!CGRectEqualToRect(trackRow.frame, cell.bounds)) trackRow.frame = cell.bounds;
+            if (!CGRectEqualToRect(trackRow.frame, GMCellContentRect(cell))) trackRow.frame = GMCellContentRect(cell);
             if ([cell.subviews lastObject] != trackRow) [cell bringSubviewToFront:trackRow];
             GMHideLegacyMediaContentInCell(cell, YES);
             [trackRow configureWithMediaItem:mediaItem fallbackNum:lbl0 fallbackTitle:lbl1 fallbackDuration:lbl2];
@@ -4226,11 +4404,11 @@ static void GMUpdateMediaCell(IUMediaTableCell *cell, id config) {
         if (trackRow) trackRow.hidden = YES;
         GMEnsureCellEdgeMasks(cell, NO);
         if (!psRow) {
-            psRow = [[GlassPlayShuffleRowView alloc] initWithFrame:cell.bounds cell:cell];
+            psRow = [[GlassPlayShuffleRowView alloc] initWithFrame:GMCellContentRect(cell) cell:cell];
             [cell addSubview:psRow];
         }
         psRow.hidden = NO;
-        if (!CGRectEqualToRect(psRow.frame, cell.bounds)) psRow.frame = cell.bounds;
+        if (!CGRectEqualToRect(psRow.frame, GMCellContentRect(cell))) psRow.frame = GMCellContentRect(cell);
         if ([cell.subviews lastObject] != psRow) [cell bringSubviewToFront:psRow];
         GMHideLegacyMediaContentInCell(cell, YES);
         return;
@@ -4243,11 +4421,11 @@ static void GMUpdateMediaCell(IUMediaTableCell *cell, id config) {
         if (trackRow) trackRow.hidden = YES;
         GMEnsureCellEdgeMasks(cell, NO);
         if (!simpleRow) {
-            simpleRow = [[GlassSimpleRowView alloc] initWithFrame:cell.bounds];
+            simpleRow = [[GlassSimpleRowView alloc] initWithFrame:GMCellContentRect(cell)];
             [cell addSubview:simpleRow];
         }
         simpleRow.hidden = NO;
-        if (!CGRectEqualToRect(simpleRow.frame, cell.bounds)) simpleRow.frame = cell.bounds;
+        if (!CGRectEqualToRect(simpleRow.frame, GMCellContentRect(cell))) simpleRow.frame = GMCellContentRect(cell);
         if ([cell.subviews lastObject] != simpleRow) [cell bringSubviewToFront:simpleRow];
         GMHideLegacyMediaContentInCell(cell, YES);
 
@@ -4271,6 +4449,8 @@ static void GMUpdateMediaCell(IUMediaTableCell *cell, id config) {
     if (trackRow) trackRow.hidden = YES;
     GMHideLegacyMediaContentInCell(cell, NO);
     GMEnsureCellEdgeMasks(cell, YES);
+    // Button strip rows (Sửa / Xóa hết / Xóa DS / Xong) -> dark Apple Music pills
+    GMApplyButtonStripToCell(cell);
 }
 
 static void GMStyleHeaderLabelsRecursive(UIView *v) {
@@ -4515,19 +4695,19 @@ static void GMStyleSearchBarRecursive(UIView *root) {
     }
 
     if (songRow && !songRow.hidden) {
-        if (!CGRectEqualToRect(songRow.frame, self.bounds)) songRow.frame = self.bounds;
+        if (!CGRectEqualToRect(songRow.frame, GMCellContentRect(self))) songRow.frame = GMCellContentRect(self);
         if ([self.subviews lastObject] != songRow) [self bringSubviewToFront:songRow];
     }
     if (psRow && !psRow.hidden) {
-        if (!CGRectEqualToRect(psRow.frame, self.bounds)) psRow.frame = self.bounds;
+        if (!CGRectEqualToRect(psRow.frame, GMCellContentRect(self))) psRow.frame = GMCellContentRect(self);
         if ([self.subviews lastObject] != psRow) [self bringSubviewToFront:psRow];
     }
     if (simpleRow && !simpleRow.hidden) {
-        if (!CGRectEqualToRect(simpleRow.frame, self.bounds)) simpleRow.frame = self.bounds;
+        if (!CGRectEqualToRect(simpleRow.frame, GMCellContentRect(self))) simpleRow.frame = GMCellContentRect(self);
         if ([self.subviews lastObject] != simpleRow) [self bringSubviewToFront:simpleRow];
     }
     if (trackRow && !trackRow.hidden) {
-        if (!CGRectEqualToRect(trackRow.frame, self.bounds)) trackRow.frame = self.bounds;
+        if (!CGRectEqualToRect(trackRow.frame, GMCellContentRect(self))) trackRow.frame = GMCellContentRect(self);
         if ([self.subviews lastObject] != trackRow) [self bringSubviewToFront:trackRow];
     }
 }
@@ -5435,6 +5615,9 @@ static void GMStyleStandardTableCell(UITableViewCell *cell) {
         }
     }
     GMEnsureCellEdgeMasks(cell, YES);
+    if (!(cell.textLabel && cell.textLabel.text.length > 0)) {
+        GMApplyButtonStripToCell(cell);
+    }
 }
 
 %hook UITableViewCell
@@ -5680,6 +5863,12 @@ static void GMStyleCustomizeSubviews(UIView *root) {
     }
 
     UIView *flatBack = [self viewWithTag:kGlassBackBtnTag];
+    // Back button collapsed (e.g. playlist edit mode hides it) -> never draw the clipped "-.-" ghost
+    if (self.bounds.size.width < 30.0f || self.hidden || self.alpha < 0.05f) {
+        if (flatBack && !flatBack.hidden) flatBack.hidden = YES;
+        return;
+    }
+    if (flatBack && flatBack.hidden) flatBack.hidden = NO;
     CGRect targetFrame = CGRectMake(-2.0f, 0.0f, self.bounds.size.width + 6.0f, self.bounds.size.height);
     if (!flatBack) {
         flatBack = [[UIView alloc] initWithFrame:targetFrame];
