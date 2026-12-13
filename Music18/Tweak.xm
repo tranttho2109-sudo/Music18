@@ -6374,6 +6374,13 @@ static const char kGMScrollbarKey = 0;
     UITableView *tv = self.tableView;
     if (!tv || !tv.superview) return;
 
+    // Never show native playlist table's scrollbar on top of our Playlist hero overlay (prevents double scrollbar!)
+    UIView *azOv = [tv.superview viewWithTag:kGlassAZOverlayTag];
+    if (azOv && !azOv.hidden && tv.superview != azOv) {
+        if (!self.hidden) self.hidden = YES;
+        return;
+    }
+
     CGFloat contentH = tv.contentSize.height;
     CGFloat viewH = tv.bounds.size.height;
     CGFloat maxOff = contentH - viewH + tv.contentInset.bottom;
@@ -7453,6 +7460,8 @@ static MPMediaPlaylist *GMMatchingPlaylistForVC(UIViewController *vc) {
 @property (nonatomic, assign) UITableView *nativeTableView;
 @property (nonatomic, copy) NSString *playlistName;
 @property (nonatomic, strong) UITableView *tableView;
+@property (nonatomic, strong) UIImageView *heroAmbientBgView;
+@property (nonatomic, strong) UIView *heroCoverShadow;
 @property (nonatomic, strong) UIImageView *heroCollageView;
 @property (nonatomic, strong) UIButton *coverPickerBadge;
 @property (nonatomic, strong) UIView *coverMenuOverlay;
@@ -7516,79 +7525,99 @@ static MPMediaPlaylist *GMMatchingPlaylistForVC(UIViewController *vc) {
         self.tableView.contentInset = UIEdgeInsetsMake(0.0f, 0.0f, 64.0f, 0.0f);
         [self addSubview:self.tableView];
 
-        // YouTube Music-style Hero Header: 2x2 Album Collage + Smooth Fade + Centered Title + Circular Controls
+        // Spotify-style Square Cover Hero Header: Ambient Gradient + Centered Square Cover + Left-Aligned Title/Stats + Circular Controls
         CGFloat w = MAX(320.0f, frame.size.width);
-        CGFloat heroH = 204.0f;
-        CGFloat totalHdrH = 310.0f;
+        CGFloat coverSide = 162.0f;
+        CGFloat coverTop = 14.0f;
+        CGFloat totalHdrH = 314.0f;
         UIView *hdr = [[UIView alloc] initWithFrame:CGRectMake(0.0f, 0.0f, w, totalHdrH)];
         hdr.tag = kGlassPlaylistHdrTag;
         hdr.backgroundColor = [UIColor blackColor];
 
-        self.heroCollageView = [[UIImageView alloc] initWithFrame:CGRectMake(0.0f, 0.0f, w, heroH)];
-        self.heroCollageView.autoresizingMask = UIViewAutoresizingFlexibleWidth;
-        self.heroCollageView.contentMode = UIViewContentModeScaleAspectFill;
-        self.heroCollageView.clipsToBounds = YES;
-        self.heroCollageView.userInteractionEnabled = YES;
-        self.heroCollageView.backgroundColor = [UIColor colorWithRed:0.10f green:0.10f blue:0.12f alpha:1.0f];
-        UITapGestureRecognizer *heroTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(onHeroCoverTapped)];
-        [self.heroCollageView addGestureRecognizer:heroTap];
-        [hdr addSubview:self.heroCollageView];
+        // Soft blurred ambient color backdrop fading smoothly down to pure black
+        self.heroAmbientBgView = [[UIImageView alloc] initWithFrame:CGRectMake(0.0f, 0.0f, w, 250.0f)];
+        self.heroAmbientBgView.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+        self.heroAmbientBgView.contentMode = UIViewContentModeScaleAspectFill;
+        self.heroAmbientBgView.clipsToBounds = YES;
+        self.heroAmbientBgView.alpha = 0.62f;
+        self.heroAmbientBgView.userInteractionEnabled = NO;
+        [hdr addSubview:self.heroAmbientBgView];
 
-        // Subtle translucent camera badge at top-right of hero banner to change playlist cover
-        self.coverPickerBadge = [UIButton buttonWithType:UIButtonTypeCustom];
-        self.coverPickerBadge.frame = CGRectMake(w - 40.0f, 10.0f, 28.0f, 28.0f);
-        self.coverPickerBadge.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
-        self.coverPickerBadge.backgroundColor = [UIColor colorWithWhite:0.0f alpha:0.46f];
-        self.coverPickerBadge.layer.cornerRadius = 14.0f;
-        self.coverPickerBadge.layer.borderWidth = 0.5f;
-        self.coverPickerBadge.layer.borderColor = [UIColor colorWithWhite:1.0f alpha:0.22f].CGColor;
-        [self.coverPickerBadge setImage:GMCameraBadgeIcon([UIColor colorWithWhite:0.95f alpha:1.0f]) forState:UIControlStateNormal];
-        [self.coverPickerBadge addTarget:self action:@selector(onHeroCoverTapped) forControlEvents:UIControlEventTouchUpInside];
-        [hdr addSubview:self.coverPickerBadge];
-
-        // Smooth bottom black gradient melting collage into pure black background
         CAGradientLayer *fade = [CAGradientLayer layer];
-        fade.frame = CGRectMake(0.0f, 44.0f, w, heroH - 42.0f);
+        fade.frame = self.heroAmbientBgView.bounds;
         fade.colors = [NSArray arrayWithObjects:
-            (id)[UIColor colorWithWhite:0.0f alpha:0.0f].CGColor,
-            (id)[UIColor colorWithWhite:0.0f alpha:0.34f].CGColor,
-            (id)[UIColor colorWithWhite:0.0f alpha:0.86f].CGColor,
+            (id)[UIColor colorWithWhite:0.0f alpha:0.20f].CGColor,
+            (id)[UIColor colorWithWhite:0.0f alpha:0.55f].CGColor,
+            (id)[UIColor colorWithWhite:0.0f alpha:0.92f].CGColor,
             (id)[UIColor blackColor].CGColor,
             nil];
         fade.locations = [NSArray arrayWithObjects:
             [NSNumber numberWithFloat:0.0f],
-            [NSNumber numberWithFloat:0.46f],
-            [NSNumber numberWithFloat:0.82f],
+            [NSNumber numberWithFloat:0.48f],
+            [NSNumber numberWithFloat:0.84f],
             [NSNumber numberWithFloat:1.0f],
             nil];
-        [self.heroCollageView.layer addSublayer:fade];
+        [self.heroAmbientBgView.layer addSublayer:fade];
 
-        // Centered bold white Playlist title over bottom edge of collage
-        self.heroTitleLabel = [[UILabel alloc] initWithFrame:CGRectMake(18.0f, heroH - 36.0f, w - 36.0f, 34.0f)];
+        // Centered Square Rounded Playlist Cover (1:1 aspect ratio, soft drop shadow, tappable to change photo)
+        CGFloat coverX = floorf((float)((w - coverSide) * 0.5f));
+        self.heroCoverShadow = [[UIView alloc] initWithFrame:CGRectMake(coverX, coverTop, coverSide, coverSide)];
+        self.heroCoverShadow.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin;
+        self.heroCoverShadow.backgroundColor = [UIColor clearColor];
+        self.heroCoverShadow.layer.shadowColor = [UIColor blackColor].CGColor;
+        self.heroCoverShadow.layer.shadowOpacity = 0.55f;
+        self.heroCoverShadow.layer.shadowRadius = 14.0f;
+        self.heroCoverShadow.layer.shadowOffset = CGSizeMake(0.0f, 8.0f);
+        self.heroCoverShadow.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:self.heroCoverShadow.bounds cornerRadius:8.0f].CGPath;
+        [hdr addSubview:self.heroCoverShadow];
+
+        self.heroCollageView = [[UIImageView alloc] initWithFrame:self.heroCoverShadow.bounds];
+        self.heroCollageView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        self.heroCollageView.contentMode = UIViewContentModeScaleAspectFill;
+        self.heroCollageView.layer.cornerRadius = 8.0f;
+        self.heroCollageView.clipsToBounds = YES;
+        self.heroCollageView.userInteractionEnabled = YES;
+        self.heroCollageView.backgroundColor = [UIColor colorWithRed:0.12f green:0.12f blue:0.14f alpha:1.0f];
+        UITapGestureRecognizer *heroTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(onHeroCoverTapped)];
+        [self.heroCollageView addGestureRecognizer:heroTap];
+        [self.heroCoverShadow addSubview:self.heroCollageView];
+
+        // Subtle translucent camera badge tucked at bottom-right inside square cover
+        self.coverPickerBadge = [UIButton buttonWithType:UIButtonTypeCustom];
+        self.coverPickerBadge.frame = CGRectMake(coverSide - 32.0f, coverSide - 32.0f, 26.0f, 26.0f);
+        self.coverPickerBadge.backgroundColor = [UIColor colorWithWhite:0.0f alpha:0.52f];
+        self.coverPickerBadge.layer.cornerRadius = 13.0f;
+        self.coverPickerBadge.layer.borderWidth = 0.5f;
+        self.coverPickerBadge.layer.borderColor = [UIColor colorWithWhite:1.0f alpha:0.24f].CGColor;
+        [self.coverPickerBadge setImage:GMCameraBadgeIcon([UIColor colorWithWhite:0.95f alpha:1.0f]) forState:UIControlStateNormal];
+        [self.coverPickerBadge addTarget:self action:@selector(onHeroCoverTapped) forControlEvents:UIControlEventTouchUpInside];
+        [self.heroCollageView addSubview:self.coverPickerBadge];
+
+        // Left-aligned bold white Playlist title right below square cover (Spotify style)
+        CGFloat titleY = coverTop + coverSide + 14.0f;
+        self.heroTitleLabel = [[UILabel alloc] initWithFrame:CGRectMake(16.0f, titleY, w - 32.0f, 28.0f)];
         self.heroTitleLabel.autoresizingMask = UIViewAutoresizingFlexibleWidth;
         self.heroTitleLabel.backgroundColor = [UIColor clearColor];
         self.heroTitleLabel.textColor = [UIColor whiteColor];
-        self.heroTitleLabel.textAlignment = NSTextAlignmentCenter;
-        self.heroTitleLabel.font = [UIFont fontWithName:@"HelveticaNeue-Bold" size:24.0f];
-        if (!self.heroTitleLabel.font) self.heroTitleLabel.font = [UIFont boldSystemFontOfSize:24.0f];
+        self.heroTitleLabel.textAlignment = NSTextAlignmentLeft;
+        self.heroTitleLabel.font = [UIFont fontWithName:@"HelveticaNeue-Bold" size:22.0f];
+        if (!self.heroTitleLabel.font) self.heroTitleLabel.font = [UIFont boldSystemFontOfSize:22.0f];
         self.heroTitleLabel.adjustsFontSizeToFitWidth = YES;
-        self.heroTitleLabel.minimumScaleFactor = 0.68f;
-        self.heroTitleLabel.shadowColor = [UIColor colorWithWhite:0.0f alpha:0.55f];
-        self.heroTitleLabel.shadowOffset = CGSizeMake(0.0f, 1.0f);
+        self.heroTitleLabel.minimumScaleFactor = 0.70f;
         self.heroTitleLabel.text = name ? name : @"";
         [hdr addSubview:self.heroTitleLabel];
 
-        // Centered stats subtitle ("42 bài hát · 2 giờ 35 phút")
-        self.statsLabel = [[UILabel alloc] initWithFrame:CGRectMake(18.0f, heroH + 2.0f, w - 36.0f, 20.0f)];
+        // Left-aligned stats subtitle ("306 bài hát · 20 giờ 32 phút")
+        self.statsLabel = [[UILabel alloc] initWithFrame:CGRectMake(16.0f, titleY + 30.0f, w - 32.0f, 18.0f)];
         self.statsLabel.autoresizingMask = UIViewAutoresizingFlexibleWidth;
         self.statsLabel.backgroundColor = [UIColor clearColor];
         self.statsLabel.textColor = GMSecondaryGrayColor();
-        self.statsLabel.textAlignment = NSTextAlignmentCenter;
+        self.statsLabel.textAlignment = NSTextAlignmentLeft;
         self.statsLabel.font = [UIFont fontWithName:@"HelveticaNeue-Medium" size:12.5f];
         [hdr addSubview:self.statsLabel];
 
-        // Action Row: 3 dark circular buttons on left (Shuffle, Edit, A-Z) + 1 large white Play circle on right
-        CGFloat rowMidY = heroH + 62.0f;
+        // Keep exact Action Row: 3 dark circular buttons on left (Shuffle, Edit, A-Z) + 1 large white Play circle on right
+        CGFloat rowMidY = titleY + 84.0f;
         UIColor *whiteInk = [UIColor colorWithWhite:0.94f alpha:1.0f];
 
         self.shuffleBtn = [self makeHeroCircleButtonAt:CGRectMake(16.0f, rowMidY - 19.0f, 38.0f, 38.0f)
@@ -7652,17 +7681,20 @@ static MPMediaPlaylist *GMMatchingPlaylistForVC(UIViewController *vc) {
     NSNumber *plPID = pl ? [pl valueForProperty:MPMediaPlaylistPropertyPersistentID] : nil;
     NSString *plName = pl ? [pl valueForProperty:MPMediaPlaylistPropertyName] : self.playlistName;
     NSInteger cnt = pl ? (NSInteger)pl.items.count : 0;
-    NSString *cacheKey = [NSString stringWithFormat:@"PLHERO_%@_%ld_%lu", (plPID ? plPID : (plName ? plName : @"0")), (long)cnt, (unsigned long)gPlaylistCoverRevision];
+    NSString *idPart = [NSString stringWithFormat:@"%@_%ld_%lu", (plPID ? plPID : (plName ? plName : @"0")), (long)cnt, (unsigned long)gPlaylistCoverRevision];
+    NSString *cacheKey = [@"PLSQ_" stringByAppendingString:idPart];
+    NSString *blurKey = [@"PLAMB_" stringByAppendingString:idPart];
     UIImage *cached = [gSongThumbCache objectForKey:cacheKey];
+    UIImage *cachedBlur = [gSongThumbCache objectForKey:blurKey];
     if (cached) {
         self.heroCollageView.image = cached;
+        if (cachedBlur) self.heroAmbientBgView.image = cachedBlur;
         return;
     }
 
     self.heroLoadGen += 1;
     NSUInteger myGen = self.heroLoadGen;
-    CGSize targetSz = self.heroCollageView.bounds.size;
-    if (targetSz.width < 100.0f) targetSz = CGSizeMake(320.0f, 204.0f);
+    CGSize targetSz = CGSizeMake(162.0f, 162.0f);
 
     __weak GlassPlaylistAZOverlayView *weakSelf = self;
     dispatch_async(gThumbQueue, ^{
@@ -7670,11 +7702,14 @@ static MPMediaPlaylist *GMMatchingPlaylistForVC(UIViewController *vc) {
         if (!checkSelf || checkSelf.heroLoadGen != myGen) return;
         UIImage *collage = GMRenderPlaylistCollage(pl, targetSz, 0.0f, NO);
         if (!collage) return;
+        UIImage *ambient = GMBlurredBackgroundImage(collage);
         [gSongThumbCache setObject:collage forKey:cacheKey];
+        if (ambient) [gSongThumbCache setObject:ambient forKey:blurKey];
         dispatch_async(dispatch_get_main_queue(), ^{
             GlassPlaylistAZOverlayView *strongSelf = weakSelf;
             if (!strongSelf || strongSelf.heroLoadGen != myGen) return;
             strongSelf.heroCollageView.image = collage;
+            if (ambient) strongSelf.heroAmbientBgView.image = ambient;
         });
     });
 }
@@ -7962,6 +7997,13 @@ static MPMediaPlaylist *GMMatchingPlaylistForVC(UIViewController *vc) {
     BOOL editingNative = self.inNativeEditMode || (self.nativeTableView && self.nativeTableView.editing);
     BOOL wantHero = (self.totalItemCount > 0) && !editingNative;
     self.hidden = !wantHero;
+    if (self.nativeTableView) {
+        GlassFastScrollbarView *nativeBar = (GlassFastScrollbarView *)objc_getAssociatedObject(self.nativeTableView, &kGMScrollbarKey);
+        if (nativeBar) {
+            if (wantHero) nativeBar.hidden = YES;
+            else [nativeBar syncWithTableView:NO];
+        }
+    }
     if (wantHero && self.superview) {
         [self.superview bringSubviewToFront:self];
     }
@@ -8017,10 +8059,34 @@ static MPMediaPlaylist *GMMatchingPlaylistForVC(UIViewController *vc) {
     }
 }
 
-- (NSInteger)nativeSongRowOffset {
+- (NSInteger)totalNativeRows {
     UITableView *ntv = self.nativeTableView;
-    if (!ntv || [ntv numberOfSections] == 0) return 0;
-    NSInteger totalRows = [ntv numberOfRowsInSection:0];
+    if (!ntv) return 0;
+    NSInteger secs = [ntv numberOfSections];
+    NSInteger total = 0;
+    for (NSInteger s = 0; s < secs; s++) {
+        total += [ntv numberOfRowsInSection:s];
+    }
+    return total;
+}
+
+- (NSIndexPath *)nativeIndexPathForFlatIndex:(NSInteger)flatIdx {
+    UITableView *ntv = self.nativeTableView;
+    if (!ntv || flatIdx < 0) return nil;
+    NSInteger secs = [ntv numberOfSections];
+    NSInteger running = 0;
+    for (NSInteger s = 0; s < secs; s++) {
+        NSInteger rows = [ntv numberOfRowsInSection:s];
+        if (flatIdx < running + rows) {
+            return [NSIndexPath indexPathForRow:(flatIdx - running) inSection:s];
+        }
+        running += rows;
+    }
+    return nil;
+}
+
+- (NSInteger)nativeSongRowOffset {
+    NSInteger totalRows = [self totalNativeRows];
     if (totalRows > self.totalItemCount) {
         return totalRows - self.totalItemCount;
     }
@@ -8030,11 +8096,15 @@ static MPMediaPlaylist *GMMatchingPlaylistForVC(UIViewController *vc) {
 - (void)playNativeOrigIndex:(NSInteger)origIdx {
     UITableView *ntv = self.nativeTableView;
     if (!ntv || ![ntv.delegate respondsToSelector:@selector(tableView:didSelectRowAtIndexPath:)]) return;
+    [ntv layoutIfNeeded];
     NSInteger offset = [self nativeSongRowOffset];
-    NSInteger targetRow = offset + origIdx;
-    if ([ntv numberOfSections] > 0 && targetRow >= 0 && targetRow < [ntv numberOfRowsInSection:0]) {
-        [ntv.delegate tableView:ntv didSelectRowAtIndexPath:[NSIndexPath indexPathForRow:targetRow inSection:0]];
-    }
+    NSIndexPath *targetIP = [self nativeIndexPathForFlatIndex:(offset + origIdx)];
+    if (!targetIP) return;
+    @try {
+        [ntv scrollToRowAtIndexPath:targetIP atScrollPosition:UITableViewScrollPositionMiddle animated:NO];
+        [ntv selectRowAtIndexPath:targetIP animated:NO scrollPosition:UITableViewScrollPositionNone];
+        [ntv.delegate tableView:ntv didSelectRowAtIndexPath:targetIP];
+    } @catch (NSException *e) {}
 }
 
 - (void)onAZPlayTapped {
@@ -8054,10 +8124,14 @@ static MPMediaPlaylist *GMMatchingPlaylistForVC(UIViewController *vc) {
 - (void)onAZShuffleTapped {
     UITableView *ntv = self.nativeTableView;
     if (!ntv || ![ntv.delegate respondsToSelector:@selector(tableView:didSelectRowAtIndexPath:)]) return;
+    [ntv layoutIfNeeded];
     NSInteger offset = [self nativeSongRowOffset];
-    if (offset >= 1 && [ntv numberOfSections] > 0) {
-        // Native shuffle row sits immediately before song 0 (row = offset - 1)
-        [ntv.delegate tableView:ntv didSelectRowAtIndexPath:[NSIndexPath indexPathForRow:(offset - 1) inSection:0]];
+    NSIndexPath *shufIP = (offset >= 1) ? [self nativeIndexPathForFlatIndex:(offset - 1)] : nil;
+    if (shufIP) {
+        @try {
+            [ntv scrollToRowAtIndexPath:shufIP atScrollPosition:UITableViewScrollPositionTop animated:NO];
+            [ntv.delegate tableView:ntv didSelectRowAtIndexPath:shufIP];
+        } @catch (NSException *e) {}
     } else {
         MPAVController *player = GMGetPlayer(nil);
         if (player && [player respondsToSelector:@selector(setShuffleType:)]) [player setShuffleType:1];
@@ -8135,6 +8209,14 @@ static MPMediaPlaylist *GMMatchingPlaylistForVC(UIViewController *vc) {
     if (indexPath.section < 0 || (NSUInteger)indexPath.section >= self.sectionEntries.count) return;
     NSArray *arr = [self.sectionEntries objectAtIndex:(NSUInteger)indexPath.section];
     if (indexPath.row < 0 || (NSUInteger)indexPath.row >= arr.count) return;
+    UITableViewCell *cell = [tableView cellForRowAtIndexPath:indexPath];
+    GlassSongRowView *row = cell ? (GlassSongRowView *)[cell.contentView viewWithTag:kGlassSongRowTag] : nil;
+    if (row) {
+        [row setHighlightedState:YES];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.14 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [row setHighlightedState:NO];
+        });
+    }
     GlassAZEntry *entry = [arr objectAtIndex:(NSUInteger)indexPath.row];
     [self playNativeOrigIndex:entry.origIndex];
 }
