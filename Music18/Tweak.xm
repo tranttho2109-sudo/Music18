@@ -23,7 +23,6 @@ static const NSInteger kGlassSimpleRowTag   = 260607;
 static const NSInteger kGlassOverscrollTag  = 260608;
 static const NSInteger kGlassEdgeMaskTopTag = 260609;
 static const NSInteger kGlassEdgeMaskBotTag = 260610;
-static const NSInteger kGlassBackBtnTag     = 260611;
 static const NSInteger kGlassSearchTopMask  = 260612;
 static const NSInteger kGlassAlbumTrackTag  = 260613;
 static const NSInteger kGlassAlbumHdrInfo   = 260614;
@@ -146,6 +145,7 @@ static UIImage *GMModernChevronImage(void) {
 
 @interface UINavigationItemButtonView : UIView
 - (NSString *)title;
+- (BOOL)pressed;
 @end
 
 @interface IUAlbumHeaderView : UIView
@@ -2076,7 +2076,7 @@ static void GMNavigateToLibraryCollection(UITabBarController *tbc, BOOL isAlbum,
         self.lyricsEmptyLabel.hidden = YES;
         [self.lyricsContainer addSubview:self.lyricsEmptyLabel];
 
-        // 4. Song Title + Artist (Marquee scrolling for long names + tap artist for Info/Jump)
+        // 4. Song Title + Artist (Marquee scrolling for long names)
         self.titleLabel = [[GlassMarqueeLabel alloc] initWithFrame:CGRectMake(24.0f, 248.0f, frame.size.width - 116.0f, 23.0f)];
         self.titleLabel.textColor = [UIColor whiteColor];
         self.titleLabel.font = [UIFont fontWithName:@"HelveticaNeue-Bold" size:18.0f];
@@ -2085,8 +2085,7 @@ static void GMNavigateToLibraryCollection(UITabBarController *tbc, BOOL isAlbum,
         self.artistLabel = [[GlassMarqueeLabel alloc] initWithFrame:CGRectMake(24.0f, 271.0f, frame.size.width - 116.0f, 20.0f)];
         self.artistLabel.textColor = [UIColor colorWithWhite:1.0f alpha:0.66f];
         self.artistLabel.font = [UIFont fontWithName:@"HelveticaNeue" size:15.0f];
-        UITapGestureRecognizer *artistTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(onMoreTapped)];
-        [self.artistLabel addGestureRecognizer:artistTap];
+        self.artistLabel.userInteractionEnabled = NO;
         [self.sheetView addSubview:self.artistLabel];
 
         self.repeatButton = [self makeCircleBadgeButtonWithFrame:CGRectMake(frame.size.width - 86.0f, 254.0f, 29.0f, 29.0f)
@@ -4832,11 +4831,16 @@ static UIImage *GMRightChevronIcon(void) {
 
 // ============================================================================
 // Apple Music Play + Shuffle Pill Buttons Row (Replaces Legacy Shuffle Row)
+// In Playlist Edit mode, swaps Play/Shuffle for a clean "Quay lại Playlist" pill.
 // ============================================================================
+static const char kGMPlaylistOverlayKey = 0;
+
 @interface GlassPlayShuffleRowView : UIView
 @property (nonatomic, assign) UITableViewCell *parentCell;
 @property (nonatomic, strong) UIButton *playButton;
 @property (nonatomic, strong) UIButton *shuffleButton;
+@property (nonatomic, strong) UIButton *returnButton;
+- (void)syncModeForParentTable;
 @end
 
 @implementation GlassPlayShuffleRowView
@@ -4859,6 +4863,19 @@ static UIImage *GMRightChevronIcon(void) {
                                                      image:GMShuffleIcon(GMAppleMusicRed())
                                                     action:@selector(onShuffleTapped)];
         [self addSubview:self.shuffleButton];
+
+        self.returnButton = [UIButton buttonWithType:UIButtonTypeCustom];
+        self.returnButton.backgroundColor = [UIColor colorWithRed:0.98f green:0.14f blue:0.24f alpha:0.18f];
+        self.returnButton.layer.cornerRadius = 9.0f;
+        self.returnButton.layer.borderWidth = 0.5f;
+        self.returnButton.layer.borderColor = [UIColor colorWithRed:0.98f green:0.14f blue:0.24f alpha:0.45f].CGColor;
+        self.returnButton.titleLabel.font = [UIFont fontWithName:@"HelveticaNeue-Bold" size:14.5f];
+        [self.returnButton setTitle:@"Quay lại Playlist" forState:UIControlStateNormal];
+        [self.returnButton setTitleColor:GMAppleMusicRed() forState:UIControlStateNormal];
+        [self.returnButton setTitleColor:[UIColor colorWithRed:0.98f green:0.14f blue:0.24f alpha:0.55f] forState:UIControlStateHighlighted];
+        [self.returnButton addTarget:self action:@selector(onReturnToPlaylistTapped) forControlEvents:UIControlEventTouchUpInside];
+        self.returnButton.hidden = YES;
+        [self addSubview:self.returnButton];
     }
     return self;
 }
@@ -4876,8 +4893,35 @@ static UIImage *GMRightChevronIcon(void) {
     return btn;
 }
 
+- (UIView *)findPlaylistOverlayView {
+    UITableView *tv = [self findParentTableView];
+    if (!tv) return nil;
+    UIView *ov = objc_getAssociatedObject(tv, &kGMPlaylistOverlayKey);
+    if (ov) return ov;
+    UIView *p = tv.superview;
+    for (int depth = 0; depth < 3 && p; depth++) {
+        UIView *found = [p viewWithTag:kGlassAZOverlayTag];
+        if (found) return found;
+        p = p.superview;
+    }
+    return nil;
+}
+
+- (void)syncModeForParentTable {
+    BOOL inPlaylistEdit = ([self findPlaylistOverlayView] != nil);
+    if (self.playButton.hidden != inPlaylistEdit) self.playButton.hidden = inPlaylistEdit;
+    if (self.shuffleButton.hidden != inPlaylistEdit) self.shuffleButton.hidden = inPlaylistEdit;
+    if (self.returnButton.hidden != !inPlaylistEdit) self.returnButton.hidden = !inPlaylistEdit;
+}
+
+- (void)didMoveToWindow {
+    [super didMoveToWindow];
+    if (self.window) [self syncModeForParentTable];
+}
+
 - (void)layoutSubviews {
     [super layoutSubviews];
+    [self syncModeForParentTable];
     CGFloat w = self.bounds.size.width;
     CGFloat h = self.bounds.size.height;
     CGFloat padX = 12.0f;
@@ -4888,8 +4932,18 @@ static UIImage *GMRightChevronIcon(void) {
 
     CGRect playF = CGRectMake(padX, btnY, btnW, btnH);
     CGRect shufF = CGRectMake(padX + btnW + gap, btnY, btnW, btnH);
+    CGRect retF  = CGRectMake(padX, btnY, MAX(40.0f, w - padX * 2.0f), btnH);
     if (!CGRectEqualToRect(self.playButton.frame, playF)) self.playButton.frame = playF;
     if (!CGRectEqualToRect(self.shuffleButton.frame, shufF)) self.shuffleButton.frame = shufF;
+    if (!CGRectEqualToRect(self.returnButton.frame, retF)) self.returnButton.frame = retF;
+}
+
+- (void)onReturnToPlaylistTapped {
+    UIView *ov = [self findPlaylistOverlayView];
+    SEL sel = NSSelectorFromString(@"onReturnFromNativeEdit");
+    if (ov && [ov respondsToSelector:sel]) {
+        ((void (*)(id, SEL))objc_msgSend)(ov, sel);
+    }
 }
 
 - (UITableView *)findParentTableView {
@@ -5619,6 +5673,7 @@ static void GMUpdateMediaCell(IUMediaTableCell *cell, id config) {
             [cell addSubview:psRow];
         }
         psRow.hidden = NO;
+        [psRow syncModeForParentTable];
         if (!CGRectEqualToRect(psRow.frame, GMCellContentRect(cell))) psRow.frame = GMCellContentRect(cell);
         if ([cell.subviews lastObject] != psRow) [cell bringSubviewToFront:psRow];
         GMHideLegacyMediaContentInCell(cell, YES);
@@ -6975,6 +7030,14 @@ static void GMStyleStandardTableCell(UITableViewCell *cell) {
             if ([sub isKindOfClass:[UIImageView class]]) {
                 ((UIImageView *)sub).image = GMBlackNavBgImage();
             }
+        } else if ([clsName rangeOfString:@"NavigationItemButtonView"].location != NSNotFound) {
+            sub.opaque = NO;
+            sub.clearsContextBeforeDrawing = YES;
+            sub.backgroundColor = [UIColor clearColor];
+            for (UIView *s2 in sub.subviews) {
+                if (!s2.hidden) s2.hidden = YES;
+            }
+            [sub setNeedsDisplay];
         } else if ([clsName rangeOfString:@"NavigationItemView"].location != NSNotFound) {
             for (UIView *s2 in sub.subviews) {
                 if ([s2 isKindOfClass:[UILabel class]]) {
@@ -7140,8 +7203,16 @@ static void GMStyleCustomizeSubviews(UIView *root) {
 
 %hook UINavigationItemButtonView
 
-- (void)layoutSubviews {
-    %orig;
+- (void)drawRect:(CGRect)rect {
+    CGContextRef c = UIGraphicsGetCurrentContext();
+    if (!c) return;
+    CGContextClearRect(c, rect);
+
+    CGFloat w = self.bounds.size.width;
+    CGFloat h = self.bounds.size.height;
+    // Collapsed back button (e.g. playlist edit mode hides it) -> draw nothing (no "-.-" ghost)
+    if (w < 26.0f || h < 14.0f || self.hidden) return;
+
     UINavigationBar *navBar = [self.superview isKindOfClass:[UINavigationBar class]] ? (UINavigationBar *)self.superview : nil;
     NSString *title = nil;
     if ([self respondsToSelector:@selector(title)]) {
@@ -7156,7 +7227,6 @@ static void GMStyleCustomizeSubviews(UIView *root) {
     }
     if (title.length == 0) {
         for (UIView *sub in self.subviews) {
-            if (sub.tag == kGlassBackBtnTag) continue;
             if ([sub isKindOfClass:[UILabel class]] && ((UILabel *)sub).text.length > 0) {
                 title = ((UILabel *)sub).text;
                 break;
@@ -7164,56 +7234,81 @@ static void GMStyleCustomizeSubviews(UIView *root) {
         }
     }
 
-    UIView *flatBack = [self viewWithTag:kGlassBackBtnTag];
-    // Back button collapsed (e.g. playlist edit mode hides it) -> never draw the clipped "-.-" ghost
-    if (self.bounds.size.width < 30.0f || self.hidden || self.alpha < 0.05f) {
-        if (flatBack && !flatBack.hidden) flatBack.hidden = YES;
-        return;
-    }
-    if (flatBack && flatBack.hidden) flatBack.hidden = NO;
-    CGRect targetFrame = CGRectMake(-2.0f, 0.0f, self.bounds.size.width + 6.0f, self.bounds.size.height);
-    if (!flatBack) {
-        flatBack = [[UIView alloc] initWithFrame:targetFrame];
-        flatBack.tag = kGlassBackBtnTag;
-        flatBack.opaque = YES;
-        flatBack.backgroundColor = [UIColor blackColor];
-        flatBack.userInteractionEnabled = NO;
+    BOOL isPressed = ([self respondsToSelector:@selector(pressed)] && [self pressed]);
+    UIColor *ink = isPressed
+        ? [UIColor colorWithRed:0.98f green:0.14f blue:0.24f alpha:0.45f]
+        : GMAppleMusicRed();
 
-        UIImageView *chev = [[UIImageView alloc] initWithFrame:CGRectMake(0.0f, floorf((float)((targetFrame.size.height - 26.0f) * 0.5f)), 18.0f, 26.0f)];
-        chev.tag = 101;
-        chev.contentMode = UIViewContentModeCenter;
-        chev.image = GMNavBackChevronButtonImage();
-        [flatBack addSubview:chev];
+    // Crisp iOS 18 red back chevron
+    CGFloat midY = floorf((float)(h * 0.5f)) + 0.5f;
+    [ink setStroke];
+    [ink setFill];
+    CGContextSetLineWidth(c, 2.2f);
+    CGContextSetLineCap(c, kCGLineCapRound);
+    CGContextSetLineJoin(c, kCGLineJoinRound);
+    CGContextMoveToPoint(c, 10.5f, midY - 6.5f);
+    CGContextAddLineToPoint(c, 3.5f, midY);
+    CGContextAddLineToPoint(c, 10.5f, midY + 6.5f);
+    CGContextStrokePath(c);
 
-        UILabel *lbl = [[UILabel alloc] initWithFrame:CGRectMake(16.0f, 0.0f, MAX(20.0f, targetFrame.size.width - 16.0f), targetFrame.size.height)];
-        lbl.tag = 102;
-        lbl.backgroundColor = [UIColor clearColor];
-        lbl.textColor = GMAppleMusicRed();
-        lbl.font = [UIFont fontWithName:@"HelveticaNeue" size:15.5f];
-        lbl.lineBreakMode = NSLineBreakByTruncatingTail;
-        [flatBack addSubview:lbl];
-
-        [self addSubview:flatBack];
-    } else if (!CGRectEqualToRect(flatBack.frame, targetFrame)) {
-        flatBack.frame = targetFrame;
-    }
-
-    UIView *chev = [flatBack viewWithTag:101];
-    UILabel *lbl = (UILabel *)[flatBack viewWithTag:102];
-    if (chev) {
-        CGRect cf = CGRectMake(0.0f, floorf((float)((flatBack.bounds.size.height - 26.0f) * 0.5f)), 18.0f, 26.0f);
-        if (!CGRectEqualToRect(chev.frame, cf)) chev.frame = cf;
-    }
-    if (lbl) {
-        CGRect lf = CGRectMake(16.0f, 0.0f, MAX(20.0f, flatBack.bounds.size.width - 16.0f), flatBack.bounds.size.height);
-        if (!CGRectEqualToRect(lbl.frame, lf)) lbl.frame = lf;
-        if (title.length > 0 && ![lbl.text isEqualToString:title]) {
-            lbl.text = title;
+    // Clean flat red back title (auto-fits width cleanly without iOS 6 glossy pill)
+    if (title.length > 0 && w > 24.0f) {
+        CGFloat textX = 15.0f;
+        CGFloat availW = MAX(8.0f, w - textX);
+        UIFont *font = [UIFont fontWithName:@"HelveticaNeue" size:15.5f];
+        if (!font) font = [UIFont systemFontOfSize:15.5f];
+        CGSize tsz = [title sizeWithFont:font];
+        if (tsz.width > availW) {
+            font = [UIFont fontWithName:@"HelveticaNeue" size:14.0f];
+            if (!font) font = [UIFont systemFontOfSize:14.0f];
+            tsz = [title sizeWithFont:font];
         }
+        if (tsz.width > availW) {
+            font = [UIFont fontWithName:@"HelveticaNeue" size:13.0f];
+            if (!font) font = [UIFont systemFontOfSize:13.0f];
+            tsz = [title sizeWithFont:font];
+        }
+        CGFloat ty = floorf((float)((h - tsz.height) * 0.5f));
+        CGRect tr = CGRectMake(textX, ty, availW, ceilf((float)tsz.height) + 1.0f);
+        [title drawInRect:tr withFont:font lineBreakMode:NSLineBreakByTruncatingTail];
     }
-    if ([self.subviews lastObject] != flatBack) {
-        [self bringSubviewToFront:flatBack];
+}
+
+- (void)didMoveToSuperview {
+    %orig;
+    self.opaque = NO;
+    self.clearsContextBeforeDrawing = YES;
+    self.backgroundColor = [UIColor clearColor];
+    for (UIView *sub in self.subviews) {
+        if (!sub.hidden) sub.hidden = YES;
     }
+    [self setNeedsDisplay];
+}
+
+- (void)layoutSubviews {
+    %orig;
+    self.opaque = NO;
+    self.clearsContextBeforeDrawing = YES;
+    self.backgroundColor = [UIColor clearColor];
+    for (UIView *sub in self.subviews) {
+        if (!sub.hidden) sub.hidden = YES;
+    }
+    [self setNeedsDisplay];
+}
+
+- (void)setPressed:(BOOL)pressed {
+    %orig;
+    [self setNeedsDisplay];
+}
+
+- (void)setFrame:(CGRect)frame {
+    %orig;
+    [self setNeedsDisplay];
+}
+
+- (void)setBounds:(CGRect)bounds {
+    %orig;
+    [self setNeedsDisplay];
 }
 
 %end
@@ -7659,6 +7754,9 @@ static MPMediaPlaylist *GMMatchingPlaylistForVC(UIViewController *vc) {
 }
 
 - (void)dealloc {
+    if (self.nativeTableView && objc_getAssociatedObject(self.nativeTableView, &kGMPlaylistOverlayKey) == self) {
+        objc_setAssociatedObject(self.nativeTableView, &kGMPlaylistOverlayKey, nil, OBJC_ASSOCIATION_ASSIGN);
+    }
     self.tableView.dataSource = nil;
     self.tableView.delegate = nil;
 }
@@ -8011,14 +8109,47 @@ static MPMediaPlaylist *GMMatchingPlaylistForVC(UIViewController *vc) {
 
 - (void)onReturnFromNativeEdit {
     self.inNativeEditMode = NO;
-    if (self.nativeTableView && self.nativeTableView.editing) {
-        [self.nativeTableView setEditing:NO animated:NO];
+    UITableView *ntv = self.nativeTableView;
+    BOOL wasEditing = (ntv && ntv.editing);
+    if (wasEditing) {
+        BOOL clickedDone = NO;
+        for (UITableViewCell *cell in ntv.visibleCells) {
+            GlassButtonStripView *strip = (GlassButtonStripView *)[cell viewWithTag:kGlassBtnStripTag];
+            if (!strip) continue;
+            for (UIView *sub in strip.subviews) {
+                if ([sub isKindOfClass:[UIButton class]]) {
+                    UIButton *b = (UIButton *)sub;
+                    NSString *t = [b titleForState:UIControlStateNormal];
+                    if (t && ([t rangeOfString:@"Xong" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                              [t rangeOfString:@"Done" options:NSCaseInsensitiveSearch].location != NSNotFound)) {
+                        [b sendActionsForControlEvents:UIControlEventTouchUpInside];
+                        clickedDone = YES;
+                        break;
+                    }
+                }
+            }
+            if (clickedDone) break;
+        }
+        if (!clickedDone) {
+            [ntv setEditing:NO animated:NO];
+        }
     }
-    MPMediaPlaylist *pl = GMMatchingPlaylistForVC(self.ownerVC);
-    if (pl) {
-        [self reloadFromPlaylist:pl];
+
+    __weak GlassPlaylistAZOverlayView *weakSelf = self;
+    void (^finishReturn)(void) = ^{
+        GlassPlaylistAZOverlayView *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        MPMediaPlaylist *pl = GMMatchingPlaylistForVC(strongSelf.ownerVC);
+        if (pl) {
+            [strongSelf reloadFromPlaylist:pl];
+        } else {
+            [strongSelf syncVisibilityAndNativeHeader];
+        }
+    };
+    if (wasEditing) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.06 * NSEC_PER_SEC)), dispatch_get_main_queue(), finishReturn);
     } else {
-        [self syncVisibilityAndNativeHeader];
+        finishReturn();
     }
 }
 
@@ -8035,27 +8166,14 @@ static MPMediaPlaylist *GMMatchingPlaylistForVC(UIViewController *vc) {
 
 - (void)onOpenNativeEdit {
     self.inNativeEditMode = YES;
-    self.hidden = YES;
-    [self installNativeStatsHeader];
+    [self syncVisibilityAndNativeHeader];
     UITableView *ntv = self.nativeTableView;
     if (!ntv) return;
-    // Trigger the native "Sửa" button on row 0 if present
-    UITableViewCell *row0 = [ntv cellForRowAtIndexPath:[NSIndexPath indexPathForRow:0 inSection:0]];
-    if (row0) {
-        GlassButtonStripView *strip = (GlassButtonStripView *)[row0 viewWithTag:kGlassBtnStripTag];
-        if (strip) {
-            for (UIView *sub in strip.subviews) {
-                if ([sub isKindOfClass:[UIButton class]]) {
-                    UIButton *b = (UIButton *)sub;
-                    NSString *t = [b titleForState:UIControlStateNormal];
-                    if (t && ([t rangeOfString:@"Sửa" options:NSCaseInsensitiveSearch].location != NSNotFound ||
-                              [t rangeOfString:@"Edit" options:NSCaseInsensitiveSearch].location != NSNotFound)) {
-                        [b sendActionsForControlEvents:UIControlEventTouchUpInside];
-                        return;
-                    }
-                }
-            }
-        }
+    objc_setAssociatedObject(ntv, &kGMPlaylistOverlayKey, self, OBJC_ASSOCIATION_ASSIGN);
+    [ntv setContentOffset:CGPointZero animated:NO];
+    for (UITableViewCell *cell in ntv.visibleCells) {
+        GlassPlayShuffleRowView *psRow = (GlassPlayShuffleRowView *)[cell viewWithTag:kGlassPlayShuffleTag];
+        if (psRow) [psRow syncModeForParentTable];
     }
 }
 
@@ -8243,6 +8361,7 @@ static void GMSetupPlaylistOverlayForVC(UIViewController *vc) {
         if (!ntv.editing) ov.inNativeEditMode = NO;
         if (!CGRectEqualToRect(ov.frame, vc.view.bounds)) ov.frame = vc.view.bounds;
     }
+    objc_setAssociatedObject(ntv, &kGMPlaylistOverlayKey, ov, OBJC_ASSOCIATION_ASSIGN);
     [ov reloadFromPlaylist:pl];
 }
 
