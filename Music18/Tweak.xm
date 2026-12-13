@@ -1652,18 +1652,41 @@ static void GMNavigateToLibraryCollection(UITabBarController *tbc, BOOL isAlbum,
     }
     if (!targetNav) return;
 
-    tbc.selectedViewController = targetNav;
-    [targetNav popToRootViewControllerAnimated:NO];
+    if (tbc.selectedViewController != targetNav) {
+        tbc.selectedViewController = targetNav;
+    }
+    if (targetNav.viewControllers.count > 1) {
+        [targetNav popToRootViewControllerAnimated:NO];
+    }
 
     NSNumber *pidCopy = [targetPID copy];
     NSString *nameCopy = [targetName copy];
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.10 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        UIViewController *rootVC = targetNav.topViewController;
+    __weak UINavigationController *weakNav = targetNav;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.18 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        UINavigationController *sNav = weakNav;
+        if (!sNav) return;
+        UIViewController *rootVC = sNav.topViewController;
+        if (!rootVC || !rootVC.isViewLoaded) return;
         UITableView *tv = GMFindFirstTableViewInView(rootVC.view);
-        if (!tv) return;
+        if (!tv || !tv.window) return;
+        [tv layoutIfNeeded];
 
-        MPMediaQuery *query = isAlbum ? [MPMediaQuery albumsQuery] : [MPMediaQuery artistsQuery];
+        // Prefer iPodUI's live dataSource query when available so row indices match 1:1 (including Compilations / Album Artists)
+        MPMediaQuery *query = nil;
+        @try {
+            id ds = [rootVC valueForKey:@"dataSource"];
+            id qObj = ds ? [ds valueForKey:@"query"] : nil;
+            if ([qObj isKindOfClass:[MPMediaQuery class]]) {
+                query = (MPMediaQuery *)qObj;
+            }
+        } @catch (NSException *e) {}
+        if (!query) {
+            query = isAlbum ? [MPMediaQuery albumsQuery] : [MPMediaQuery artistsQuery];
+        }
+
         NSArray *collections = query.collections;
+        if (collections.count == 0) return;
+
         NSInteger matchFlatIdx = NSNotFound;
         for (NSUInteger i = 0; i < collections.count; i++) {
             MPMediaItemCollection *col = [collections objectAtIndex:i];
@@ -1686,14 +1709,18 @@ static void GMNavigateToLibraryCollection(UITabBarController *tbc, BOOL isAlbum,
         }
         if (matchFlatIdx == NSNotFound) return;
 
-        // Map collection index onto UITableView (section, row) safely
         NSInteger sections = [tv numberOfSections];
+        if (sections <= 0) return;
         NSInteger totalRows = 0;
         for (NSInteger s = 0; s < sections; s++) {
             totalRows += [tv numberOfRowsInSection:s];
         }
+        if (totalRows <= 0) return;
+
         NSInteger offset = (totalRows > (NSInteger)collections.count) ? (totalRows - (NSInteger)collections.count) : 0;
         NSInteger targetFlat = matchFlatIdx + offset;
+        if (targetFlat < 0 || targetFlat >= totalRows) return;
+
         NSInteger running = 0;
         NSIndexPath *foundIP = nil;
         for (NSInteger s = 0; s < sections; s++) {
@@ -1704,12 +1731,29 @@ static void GMNavigateToLibraryCollection(UITabBarController *tbc, BOOL isAlbum,
             }
             running += rows;
         }
-        if (foundIP) {
+        if (!foundIP) return;
+        if (foundIP.section >= [tv numberOfSections] || foundIP.row >= [tv numberOfRowsInSection:foundIP.section]) return;
+
+        @try {
             [tv scrollToRowAtIndexPath:foundIP atScrollPosition:UITableViewScrollPositionMiddle animated:NO];
-            if ([tv.delegate respondsToSelector:@selector(tableView:didSelectRowAtIndexPath:)]) {
-                [tv.delegate tableView:tv didSelectRowAtIndexPath:foundIP];
-            }
+        } @catch (NSException *e) {
+            return;
         }
+
+        // Wait one runloop tick after scrolling so iPodUI realizes the cell before selection
+        __weak UITableView *weakTV = tv;
+        __weak UIViewController *weakRoot = rootVC;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            UITableView *stv = weakTV;
+            UINavigationController *sNav2 = weakNav;
+            if (!stv || !stv.window || !sNav2 || sNav2.topViewController != weakRoot) return;
+            if (foundIP.section >= [stv numberOfSections] || foundIP.row >= [stv numberOfRowsInSection:foundIP.section]) return;
+            @try {
+                if ([stv.delegate respondsToSelector:@selector(tableView:didSelectRowAtIndexPath:)]) {
+                    [stv.delegate tableView:stv didSelectRowAtIndexPath:foundIP];
+                }
+            } @catch (NSException *e) {}
+        });
     });
 }
 
@@ -1962,7 +2006,7 @@ static void GMNavigateToLibraryCollection(UITabBarController *tbc, BOOL isAlbum,
 
         // Top-right Apple Music glass buttons: Sleep Timer, Lyrics (❝❞), More/Info (•••)
         self.timerButton = [UIButton buttonWithType:UIButtonTypeCustom];
-        self.timerButton.frame = CGRectMake(frame.size.width - 114.0f, 4.0f, 30.0f, 30.0f);
+        self.timerButton.frame = CGRectMake(frame.size.width - 108.0f, 5.0f, 28.0f, 28.0f);
         self.timerButton.backgroundColor = [UIColor colorWithWhite:1.0f alpha:0.16f];
         self.timerButton.layer.cornerRadius = 8.0f;
         self.timerButton.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
@@ -1971,7 +2015,7 @@ static void GMNavigateToLibraryCollection(UITabBarController *tbc, BOOL isAlbum,
         [self.sheetView addSubview:self.timerButton];
 
         self.lyricsButton = [UIButton buttonWithType:UIButtonTypeCustom];
-        self.lyricsButton.frame = CGRectMake(frame.size.width - 78.0f, 4.0f, 30.0f, 30.0f);
+        self.lyricsButton.frame = CGRectMake(frame.size.width - 74.0f, 5.0f, 28.0f, 28.0f);
         self.lyricsButton.backgroundColor = [UIColor colorWithWhite:1.0f alpha:0.16f];
         self.lyricsButton.layer.cornerRadius = 8.0f;
         self.lyricsButton.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
@@ -1980,7 +2024,7 @@ static void GMNavigateToLibraryCollection(UITabBarController *tbc, BOOL isAlbum,
         [self.sheetView addSubview:self.lyricsButton];
 
         self.moreButton = [UIButton buttonWithType:UIButtonTypeCustom];
-        self.moreButton.frame = CGRectMake(frame.size.width - 42.0f, 4.0f, 30.0f, 30.0f);
+        self.moreButton.frame = CGRectMake(frame.size.width - 40.0f, 5.0f, 28.0f, 28.0f);
         self.moreButton.backgroundColor = [UIColor colorWithWhite:1.0f alpha:0.16f];
         self.moreButton.layer.cornerRadius = 8.0f;
         self.moreButton.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
@@ -1995,8 +2039,8 @@ static void GMNavigateToLibraryCollection(UITabBarController *tbc, BOOL isAlbum,
         [self addGestureRecognizer:self.panDownGesture];
 
         // 3. Floating rounded album artwork with GPU-fast shadowPath (+ tap lyrics, swipe left/right skip!)
-        CGFloat artSize = 204.0f;
-        self.artworkShadowView = [[UIView alloc] initWithFrame:CGRectMake((frame.size.width - artSize) * 0.5f, 34.0f, artSize, artSize)];
+        CGFloat artSize = 194.0f;
+        self.artworkShadowView = [[UIView alloc] initWithFrame:CGRectMake((frame.size.width - artSize) * 0.5f, 44.0f, artSize, artSize)];
         self.artworkShadowView.backgroundColor = [UIColor clearColor];
         self.artworkShadowView.layer.shadowColor = [UIColor blackColor].CGColor;
         self.artworkShadowView.layer.shadowOpacity = 0.45f;
@@ -2742,9 +2786,9 @@ static void GMNavigateToLibraryCollection(UITabBarController *tbc, BOOL isAlbum,
             self.volumeView.frame = CGRectMake(46.0f, volY + 1.0f, w - 92.0f, 24.0f);
         } else {
             // Full Album Art mode
-            CGFloat artSize = 204.0f;
+            CGFloat artSize = 194.0f;
             self.artworkShadowView.transform = CGAffineTransformIdentity;
-            self.artworkShadowView.frame = CGRectMake((w - artSize) * 0.5f, 34.0f, artSize, artSize);
+            self.artworkShadowView.frame = CGRectMake((w - artSize) * 0.5f, 44.0f, artSize, artSize);
             self.artworkShadowView.layer.shadowOpacity = 0.45f;
             self.artworkShadowView.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:CGRectMake(0.0f, 0.0f, artSize, artSize) cornerRadius:11.0f].CGPath;
             self.artworkImageView.layer.cornerRadius = 11.0f;
@@ -3194,7 +3238,7 @@ static void GMNavigateToLibraryCollection(UITabBarController *tbc, BOOL isAlbum,
     BOOL hasAlbum = (album.length > 0 || (mi && [mi valueForProperty:MPMediaItemPropertyAlbumPersistentID] != nil));
     BOOL hasArtist = (artist.length > 0 || (mi && [mi valueForProperty:MPMediaItemPropertyArtistPersistentID] != nil));
 
-    CGFloat cardH = 210.0f + (hasAlbum ? 48.0f : 0.0f) + (hasArtist ? 48.0f : 0.0f);
+    CGFloat cardH = 160.0f + (hasAlbum ? 48.0f : 0.0f) + (hasArtist ? 48.0f : 0.0f);
     UIView *card = [self presentDarkModalCardWithHeight:cardH];
     CGFloat w = card.bounds.size.width;
     CGFloat padX = 14.0f;
@@ -3255,16 +3299,6 @@ static void GMNavigateToLibraryCollection(UITabBarController *tbc, BOOL isAlbum,
         y += 48.0f;
     }
 
-    NSString *timerRowTitle = [[GMSleepTimerManager sharedManager] isActive]
-        ? [NSString stringWithFormat:@"Hẹn giờ tắt nhạc (%@)", [[GMSleepTimerManager sharedManager] badgeText]]
-        : @"Hẹn giờ tắt nhạc";
-    UIButton *timerRow = [self makeSheetRowButtonWithFrame:CGRectMake(padX, y, w - padX * 2.0f, 40.0f)
-                                                     title:timerRowTitle
-                                                     color:[UIColor whiteColor]
-                                                       tag:0 action:@selector(onTimerTapped)];
-    [card addSubview:timerRow];
-    y += 48.0f;
-
     UIButton *closeBtn = [self makeSheetRowButtonWithFrame:CGRectMake(padX, y, w - padX * 2.0f, 38.0f)
                                                      title:@"Đóng"
                                                      color:[UIColor colorWithWhite:0.74f alpha:1.0f]
@@ -3285,7 +3319,15 @@ static void GMNavigateToLibraryCollection(UITabBarController *tbc, BOOL isAlbum,
     [self dismissModalSheetAnimated:NO];
     [self finishPopToMusicList];
     if (tbc) {
-        GMNavigateToLibraryCollection(tbc, isAlbum, pid, name);
+        __weak UITabBarController *weakTBC = tbc;
+        NSNumber *pidCopy = [pid copy];
+        NSString *nameCopy = [name copy];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.10 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            UITabBarController *stbc = weakTBC;
+            if (stbc) {
+                GMNavigateToLibraryCollection(stbc, isAlbum, pidCopy, nameCopy);
+            }
+        });
     }
 }
 
