@@ -32,6 +32,10 @@ static const NSInteger kGlassCustomizeBgTag = 260616;
 static const NSInteger kGlassScrollbarTag   = 260617;
 static const NSInteger kGlassChevronTag     = 260618;
 static const NSInteger kGlassBtnStripTag    = 260619;
+static const NSInteger kGlassPlaylistHdrTag = 260620;
+static const NSInteger kGlassAZOverlayTag   = 260621;
+
+@class GlassMarqueeLabel;
 
 // Shared Now Playing artwork & blur cache (pre-warmed by Mini Player for 0ms expand!)
 static void *gCachedNPItemPtr = NULL;
@@ -75,13 +79,15 @@ static UIImage *GMModernChevronImage(void) {
 @property (nonatomic, assign) UITabBarController *ownerTabBarVC;
 @property (nonatomic, strong) UIView *pillView;
 @property (nonatomic, strong) UIImageView *artworkView;
-@property (nonatomic, strong) UILabel *titleLabel;
+@property (nonatomic, strong) GlassMarqueeLabel *titleLabel;
 @property (nonatomic, strong) UIButton *playPauseButton;
 @property (nonatomic, strong) UIButton *nextButton;
 @property (nonatomic, strong) UIImage *miniPlayIcon;
 @property (nonatomic, strong) UIImage *miniPauseIcon;
 @property (nonatomic, strong) UITapGestureRecognizer *tapGesture;
 @property (nonatomic, strong) UIPanGestureRecognizer *panUpGesture;
+@property (nonatomic, strong) UISwipeGestureRecognizer *swipeLeftGesture;
+@property (nonatomic, strong) UISwipeGestureRecognizer *swipeRightGesture;
 @property (nonatomic, assign) void *lastAVItemPtr;
 @property (nonatomic, assign) CGSize lastShadowSize;
 - (id)initWithTabBarController:(UITabBarController *)tbc;
@@ -1239,6 +1245,475 @@ static NSArray *GMParseLyricsString(NSString *raw, BOOL *outIsSynced) {
 }
 
 // ============================================================================
+// Vector Icons (Sleep Timer, More Dots), Duration Summary, GPU Marquee Label,
+// Process-Wide Sleep Timer, and Native Album/Artist Navigator
+// ============================================================================
+static UIImage *GMTimerIcon(UIColor *color) {
+    CGSize sz = CGSizeMake(16.0f, 16.0f);
+    UIGraphicsBeginImageContextWithOptions(sz, NO, 0.0f);
+    CGContextRef c = UIGraphicsGetCurrentContext();
+    [color setStroke];
+    [color setFill];
+    CGContextSetLineWidth(c, 1.6f);
+    CGContextSetLineCap(c, kCGLineCapRound);
+    CGContextSetLineJoin(c, kCGLineJoinRound);
+    // Stopwatch ring + top stem + hands
+    CGContextStrokeEllipseInRect(c, CGRectMake(2.2f, 3.4f, 11.6f, 11.6f));
+    CGContextMoveToPoint(c, 6.2f, 1.3f);
+    CGContextAddLineToPoint(c, 9.8f, 1.3f);
+    CGContextMoveToPoint(c, 8.0f, 1.3f);
+    CGContextAddLineToPoint(c, 8.0f, 3.2f);
+    CGContextMoveToPoint(c, 8.0f, 6.0f);
+    CGContextAddLineToPoint(c, 8.0f, 9.3f);
+    CGContextAddLineToPoint(c, 10.6f, 10.6f);
+    CGContextStrokePath(c);
+    UIImage *img = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    return img;
+}
+
+static UIImage *GMMoreDotsIcon(UIColor *color) {
+    CGSize sz = CGSizeMake(16.0f, 16.0f);
+    UIGraphicsBeginImageContextWithOptions(sz, NO, 0.0f);
+    CGContextRef c = UIGraphicsGetCurrentContext();
+    [color setFill];
+    CGContextFillEllipseInRect(c, CGRectMake(1.5f, 6.6f, 2.8f, 2.8f));
+    CGContextFillEllipseInRect(c, CGRectMake(6.6f, 6.6f, 2.8f, 2.8f));
+    CGContextFillEllipseInRect(c, CGRectMake(11.7f, 6.6f, 2.8f, 2.8f));
+    UIImage *img = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    return img;
+}
+
+static NSString *GMFormatDurationSummary(double totalSeconds) {
+    if (!isfinite(totalSeconds) || totalSeconds < 1.0) return @"";
+    NSInteger totalMins = (NSInteger)lround(totalSeconds / 60.0);
+    if (totalMins < 1) totalMins = 1;
+    NSInteger hrs = totalMins / 60;
+    NSInteger mins = totalMins % 60;
+    if (hrs > 0 && mins > 0) {
+        return [NSString stringWithFormat:@"%ld giờ %ld phút", (long)hrs, (long)mins];
+    } else if (hrs > 0) {
+        return [NSString stringWithFormat:@"%ld giờ", (long)hrs];
+    }
+    return [NSString stringWithFormat:@"%ld phút", (long)mins];
+}
+
+// GPU-Accelerated CoreAnimation Marquee Label (0% CPU, 60 FPS on iPhone 4S)
+@interface GlassMarqueeLabel : UIView
+@property (nonatomic, copy) NSString *text;
+@property (nonatomic, strong) UIFont *font;
+@property (nonatomic, strong) UIColor *textColor;
+@property (nonatomic, assign) CGFloat gap;
+@property (nonatomic, strong) UIView *scrollContent;
+@property (nonatomic, strong) UILabel *primaryLabel;
+@property (nonatomic, strong) UILabel *cloneLabel;
+@property (nonatomic, assign) CGSize lastLayoutSize;
+@property (nonatomic, assign) BOOL isScrolling;
+- (void)restartMarqueeIfNeeded;
+@end
+
+@implementation GlassMarqueeLabel
+
+- (id)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.backgroundColor = [UIColor clearColor];
+        self.clipsToBounds = YES;
+        self.gap = 36.0f;
+
+        self.scrollContent = [[UIView alloc] initWithFrame:self.bounds];
+        self.scrollContent.backgroundColor = [UIColor clearColor];
+        self.scrollContent.userInteractionEnabled = NO;
+        [self addSubview:self.scrollContent];
+
+        self.primaryLabel = [[UILabel alloc] initWithFrame:self.bounds];
+        self.primaryLabel.backgroundColor = [UIColor clearColor];
+        self.primaryLabel.textColor = [UIColor whiteColor];
+        self.primaryLabel.lineBreakMode = NSLineBreakByClipping;
+        [self.scrollContent addSubview:self.primaryLabel];
+
+        self.cloneLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+        self.cloneLabel.backgroundColor = [UIColor clearColor];
+        self.cloneLabel.textColor = [UIColor whiteColor];
+        self.cloneLabel.lineBreakMode = NSLineBreakByClipping;
+        self.cloneLabel.hidden = YES;
+        [self.scrollContent addSubview:self.cloneLabel];
+
+        [[NSNotificationCenter defaultCenter] addObserver:self
+                                                 selector:@selector(restartMarqueeIfNeeded)
+                                                     name:UIApplicationWillEnterForegroundNotification
+                                                   object:nil];
+    }
+    return self;
+}
+
+- (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+}
+
+- (void)setText:(NSString *)text {
+    NSString *next = text ? [text copy] : @"";
+    if (_text && [_text isEqualToString:next]) return;
+    _text = next;
+    self.primaryLabel.text = next;
+    self.cloneLabel.text = next;
+    [self updateMarquee];
+}
+
+- (void)setFont:(UIFont *)font {
+    _font = font;
+    self.primaryLabel.font = font;
+    self.cloneLabel.font = font;
+    [self updateMarquee];
+}
+
+- (void)setTextColor:(UIColor *)textColor {
+    _textColor = textColor;
+    self.primaryLabel.textColor = textColor;
+    self.cloneLabel.textColor = textColor;
+}
+
+- (void)setHidden:(BOOL)hidden {
+    BOOL changed = (self.hidden != hidden);
+    [super setHidden:hidden];
+    if (changed) [self updateMarquee];
+}
+
+- (void)didMoveToWindow {
+    [super didMoveToWindow];
+    [self updateMarquee];
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    if (!CGSizeEqualToSize(self.lastLayoutSize, self.bounds.size)) {
+        self.lastLayoutSize = self.bounds.size;
+        [self updateMarquee];
+    }
+}
+
+- (void)restartMarqueeIfNeeded {
+    if (self.window && !self.hidden) {
+        [self updateMarquee];
+    }
+}
+
+- (void)updateMarquee {
+    [self.scrollContent.layer removeAnimationForKey:@"GMMarquee"];
+    self.isScrolling = NO;
+
+    CGFloat availW = self.bounds.size.width;
+    CGFloat h = self.bounds.size.height;
+    if (availW < 10.0f || h < 6.0f) return;
+
+    NSString *txt = self.text;
+    UIFont *fnt = self.font ? self.font : self.primaryLabel.font;
+    CGSize sz = (txt.length > 0 && fnt) ? [txt sizeWithFont:fnt] : CGSizeZero;
+
+    if (sz.width <= availW + 1.0f) {
+        self.scrollContent.frame = CGRectMake(0.0f, 0.0f, availW, h);
+        self.primaryLabel.frame = CGRectMake(0.0f, 0.0f, availW, h);
+        self.cloneLabel.hidden = YES;
+        self.layer.mask = nil;
+        return;
+    }
+
+    CGFloat textW = ceilf((float)sz.width);
+    CGFloat step = textW + self.gap;
+    self.scrollContent.frame = CGRectMake(0.0f, 0.0f, textW + step, h);
+    self.primaryLabel.frame = CGRectMake(0.0f, 0.0f, textW, h);
+    self.cloneLabel.frame = CGRectMake(step, 0.0f, textW, h);
+    self.cloneLabel.hidden = NO;
+
+    // Subtle right-edge fade mask matching Apple Music
+    CAGradientLayer *fade = [CAGradientLayer layer];
+    fade.frame = self.bounds;
+    fade.startPoint = CGPointMake(0.0f, 0.5f);
+    fade.endPoint = CGPointMake(1.0f, 0.5f);
+    CGFloat rightFadeStart = MAX(0.70f, (availW - 14.0f) / availW);
+    fade.colors = [NSArray arrayWithObjects:
+        (id)[UIColor whiteColor].CGColor,
+        (id)[UIColor whiteColor].CGColor,
+        (id)[UIColor clearColor].CGColor,
+        nil];
+    fade.locations = [NSArray arrayWithObjects:
+        [NSNumber numberWithFloat:0.0f],
+        [NSNumber numberWithFloat:rightFadeStart],
+        [NSNumber numberWithFloat:1.0f],
+        nil];
+    self.layer.mask = fade;
+
+    if (!self.window || self.hidden) return;
+
+    CFTimeInterval pauseLead = 2.0;
+    CFTimeInterval scrollDur = MAX(2.5, (double)(step / 28.0));
+    CFTimeInterval totalDur = pauseLead + scrollDur + 0.5;
+
+    CABasicAnimation *move = [CABasicAnimation animationWithKeyPath:@"transform.translation.x"];
+    move.fromValue = [NSNumber numberWithFloat:0.0f];
+    move.toValue = [NSNumber numberWithFloat:(float)(-step)];
+    move.beginTime = pauseLead;
+    move.duration = scrollDur;
+    move.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionLinear];
+    move.fillMode = kCAFillModeForwards;
+
+    CAAnimationGroup *group = [CAAnimationGroup animation];
+    group.animations = [NSArray arrayWithObject:move];
+    group.duration = totalDur;
+    group.repeatCount = HUGE_VALF;
+    group.removedOnCompletion = NO;
+    [self.scrollContent.layer addAnimation:group forKey:@"GMMarquee"];
+    self.isScrolling = YES;
+}
+
+@end
+
+// Process-Wide Sleep Timer (Countdown + End-of-Track, survives sheet dismiss!)
+typedef NS_ENUM(NSInteger, GMSleepTimerMode) {
+    GMSleepTimerOff = 0,
+    GMSleepTimerCountdown = 1,
+    GMSleepTimerEndOfTrack = 2
+};
+
+static NSString *const kGMSleepTimerChangedNotification = @"GMSleepTimerChangedNotification";
+
+@interface GMSleepTimerManager : NSObject
+@property (nonatomic, assign) GMSleepTimerMode mode;
+@property (nonatomic, assign) CFAbsoluteTime endTime;
+@property (nonatomic, assign) void *trackedItemPtr;
+@property (nonatomic, strong) NSTimer *tickTimer;
++ (GMSleepTimerManager *)sharedManager;
+- (void)startCountdownMinutes:(NSInteger)minutes;
+- (void)startEndOfCurrentTrack;
+- (void)cancel;
+- (BOOL)isActive;
+- (NSString *)badgeText;
+- (NSString *)statusText;
+@end
+
+@implementation GMSleepTimerManager
+
++ (GMSleepTimerManager *)sharedManager {
+    static GMSleepTimerManager *sMgr = nil;
+    if (!sMgr) sMgr = [[GMSleepTimerManager alloc] init];
+    return sMgr;
+}
+
+- (id)init {
+    self = [super init];
+    if (self) {
+        [[NSNotificationCenter defaultCenter] addObserver:self
+                                                 selector:@selector(onItemChanged:)
+                                                     name:@"MPAVControllerItemChangedNotification"
+                                                   object:nil];
+    }
+    return self;
+}
+
+- (void)dealloc {
+    [self.tickTimer invalidate];
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+}
+
+- (BOOL)isActive {
+    return (self.mode != GMSleepTimerOff);
+}
+
+- (void)pausePlaybackAndClear {
+    self.mode = GMSleepTimerOff;
+    self.endTime = 0.0;
+    self.trackedItemPtr = NULL;
+    [self.tickTimer invalidate];
+    self.tickTimer = nil;
+
+    MPAVController *player = GMGetPlayer(nil);
+    if (player && [player respondsToSelector:@selector(pause)]) {
+        [player pause];
+    }
+    [[NSNotificationCenter defaultCenter] postNotificationName:kGMSleepTimerChangedNotification object:self];
+}
+
+- (void)startCountdownMinutes:(NSInteger)minutes {
+    if (minutes <= 0) {
+        [self cancel];
+        return;
+    }
+    self.mode = GMSleepTimerCountdown;
+    self.endTime = CFAbsoluteTimeGetCurrent() + (double)(minutes * 60);
+    self.trackedItemPtr = NULL;
+    [self.tickTimer invalidate];
+    self.tickTimer = [NSTimer scheduledTimerWithTimeInterval:1.0
+                                                      target:self
+                                                    selector:@selector(onTick:)
+                                                    userInfo:nil
+                                                     repeats:YES];
+    [[NSNotificationCenter defaultCenter] postNotificationName:kGMSleepTimerChangedNotification object:self];
+}
+
+- (void)startEndOfCurrentTrack {
+    MPAVController *player = GMGetPlayer(nil);
+    MPAVItem *cur = (player && [player respondsToSelector:@selector(currentItem)]) ? [player currentItem] : nil;
+    self.mode = GMSleepTimerEndOfTrack;
+    self.endTime = 0.0;
+    self.trackedItemPtr = (__bridge void *)cur;
+    [self.tickTimer invalidate];
+    self.tickTimer = nil;
+    [[NSNotificationCenter defaultCenter] postNotificationName:kGMSleepTimerChangedNotification object:self];
+}
+
+- (void)cancel {
+    self.mode = GMSleepTimerOff;
+    self.endTime = 0.0;
+    self.trackedItemPtr = NULL;
+    [self.tickTimer invalidate];
+    self.tickTimer = nil;
+    [[NSNotificationCenter defaultCenter] postNotificationName:kGMSleepTimerChangedNotification object:self];
+}
+
+- (void)onTick:(NSTimer *)timer {
+    if (self.mode != GMSleepTimerCountdown) {
+        [self.tickTimer invalidate];
+        self.tickTimer = nil;
+        return;
+    }
+    double rem = self.endTime - CFAbsoluteTimeGetCurrent();
+    if (rem <= 0.5) {
+        [self pausePlaybackAndClear];
+        return;
+    }
+    [[NSNotificationCenter defaultCenter] postNotificationName:kGMSleepTimerChangedNotification object:self];
+}
+
+- (void)onItemChanged:(NSNotification *)note {
+    if (self.mode != GMSleepTimerEndOfTrack) return;
+    MPAVController *player = GMGetPlayer(nil);
+    MPAVItem *cur = (player && [player respondsToSelector:@selector(currentItem)]) ? [player currentItem] : nil;
+    void *curPtr = (__bridge void *)cur;
+    if (curPtr != self.trackedItemPtr) {
+        [self pausePlaybackAndClear];
+    }
+}
+
+- (NSString *)badgeText {
+    if (self.mode == GMSleepTimerEndOfTrack) return @"Hết bài";
+    if (self.mode == GMSleepTimerCountdown) {
+        NSInteger rem = MAX(0, (NSInteger)ceil(self.endTime - CFAbsoluteTimeGetCurrent()));
+        NSInteger m = rem / 60;
+        NSInteger s = rem % 60;
+        return [NSString stringWithFormat:@"%ld:%02ld", (long)m, (long)s];
+    }
+    return nil;
+}
+
+- (NSString *)statusText {
+    if (self.mode == GMSleepTimerEndOfTrack) return @"Dừng khi hết bài này";
+    if (self.mode == GMSleepTimerCountdown) {
+        return [NSString stringWithFormat:@"Tự dừng sau %@", [self badgeText]];
+    }
+    return @"Đang tắt";
+}
+
+@end
+
+static UITableView *GMFindFirstTableViewInView(UIView *root) {
+    if (!root || root.tag == kGlassAZOverlayTag) return nil;
+    if ([root isKindOfClass:[UITableView class]]) return (UITableView *)root;
+    for (UIView *sub in root.subviews) {
+        UITableView *tv = GMFindFirstTableViewInView(sub);
+        if (tv) return tv;
+    }
+    return nil;
+}
+
+static void GMNavigateToLibraryCollection(UITabBarController *tbc, BOOL isAlbum, NSNumber *targetPID, NSString *targetName) {
+    if (!tbc || (!targetPID && targetName.length == 0)) return;
+
+    UINavigationController *targetNav = nil;
+    for (UIViewController *vc in tbc.viewControllers) {
+        UINavigationController *nav = [vc isKindOfClass:[UINavigationController class]] ? (UINavigationController *)vc : nil;
+        UIViewController *rootVC = (nav && nav.viewControllers.count > 0) ? [nav.viewControllers objectAtIndex:0] : vc;
+        NSString *clsName = NSStringFromClass([rootVC class]);
+        NSString *tabTitle = vc.tabBarItem.title ? vc.tabBarItem.title : @"";
+        if (isAlbum) {
+            if ([clsName rangeOfString:@"Album" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                [tabTitle rangeOfString:@"Album" options:NSCaseInsensitiveSearch].location != NSNotFound) {
+                targetNav = nav;
+                break;
+            }
+        } else {
+            if ([clsName rangeOfString:@"Artist" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                [tabTitle rangeOfString:@"Nghệ" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                [tabTitle rangeOfString:@"Artist" options:NSCaseInsensitiveSearch].location != NSNotFound) {
+                targetNav = nav;
+                break;
+            }
+        }
+    }
+    if (!targetNav) return;
+
+    tbc.selectedViewController = targetNav;
+    [targetNav popToRootViewControllerAnimated:NO];
+
+    NSNumber *pidCopy = [targetPID copy];
+    NSString *nameCopy = [targetName copy];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.10 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        UIViewController *rootVC = targetNav.topViewController;
+        UITableView *tv = GMFindFirstTableViewInView(rootVC.view);
+        if (!tv) return;
+
+        MPMediaQuery *query = isAlbum ? [MPMediaQuery albumsQuery] : [MPMediaQuery artistsQuery];
+        NSArray *collections = query.collections;
+        NSInteger matchFlatIdx = NSNotFound;
+        for (NSUInteger i = 0; i < collections.count; i++) {
+            MPMediaItemCollection *col = [collections objectAtIndex:i];
+            MPMediaItem *rep = col.representativeItem;
+            if (!rep) continue;
+            if (pidCopy) {
+                NSNumber *p = [rep valueForProperty:(isAlbum ? MPMediaItemPropertyAlbumPersistentID : MPMediaItemPropertyArtistPersistentID)];
+                if (p && [p isEqualToNumber:pidCopy]) {
+                    matchFlatIdx = (NSInteger)i;
+                    break;
+                }
+            }
+            if (matchFlatIdx == NSNotFound && nameCopy.length > 0) {
+                NSString *n = [rep valueForProperty:(isAlbum ? MPMediaItemPropertyAlbumTitle : MPMediaItemPropertyArtist)];
+                if (n && [n caseInsensitiveCompare:nameCopy] == NSOrderedSame) {
+                    matchFlatIdx = (NSInteger)i;
+                    break;
+                }
+            }
+        }
+        if (matchFlatIdx == NSNotFound) return;
+
+        // Map collection index onto UITableView (section, row) safely
+        NSInteger sections = [tv numberOfSections];
+        NSInteger totalRows = 0;
+        for (NSInteger s = 0; s < sections; s++) {
+            totalRows += [tv numberOfRowsInSection:s];
+        }
+        NSInteger offset = (totalRows > (NSInteger)collections.count) ? (totalRows - (NSInteger)collections.count) : 0;
+        NSInteger targetFlat = matchFlatIdx + offset;
+        NSInteger running = 0;
+        NSIndexPath *foundIP = nil;
+        for (NSInteger s = 0; s < sections; s++) {
+            NSInteger rows = [tv numberOfRowsInSection:s];
+            if (targetFlat < running + rows) {
+                foundIP = [NSIndexPath indexPathForRow:(targetFlat - running) inSection:s];
+                break;
+            }
+            running += rows;
+        }
+        if (foundIP) {
+            [tv scrollToRowAtIndexPath:foundIP atScrollPosition:UITableViewScrollPositionMiddle animated:NO];
+            if ([tv.delegate respondsToSelector:@selector(tableView:didSelectRowAtIndexPath:)]) {
+                [tv.delegate tableView:tv didSelectRowAtIndexPath:foundIP];
+            }
+        }
+    });
+}
+
+// ============================================================================
 // Main Apple Music Now Playing Overlay View
 // ============================================================================
 @interface GlassMusic6View : UIView <UIGestureRecognizerDelegate, UIScrollViewDelegate>
@@ -1257,11 +1732,15 @@ static NSArray *GMParseLyricsString(NSString *raw, BOOL *outIsSynced) {
 @property (nonatomic, strong) CAGradientLayer *scrimLayer;
 @property (nonatomic, strong) UIView *artworkShadowView;
 @property (nonatomic, strong) UIImageView *artworkImageView;
-@property (nonatomic, strong) UILabel *titleLabel;
-@property (nonatomic, strong) UILabel *artistLabel;
+@property (nonatomic, strong) GlassMarqueeLabel *titleLabel;
+@property (nonatomic, strong) GlassMarqueeLabel *artistLabel;
 @property (nonatomic, strong) UIButton *repeatButton;
 @property (nonatomic, strong) UIButton *shuffleButton;
+@property (nonatomic, strong) UIButton *sleepBadgeButton;
+@property (nonatomic, strong) UIButton *timerButton;
 @property (nonatomic, strong) UIButton *lyricsButton;
+@property (nonatomic, strong) UIButton *moreButton;
+@property (nonatomic, strong) UIView *modalOverlayView;
 @property (nonatomic, strong) UIView *lyricsContainer;
 @property (nonatomic, strong) UIScrollView *lyricsScrollView;
 @property (nonatomic, strong) UILabel *lyricsEmptyLabel;
@@ -1277,6 +1756,8 @@ static NSArray *GMParseLyricsString(NSString *raw, BOOL *outIsSynced) {
 @property (nonatomic, strong) UIImageView *spkHighView;
 @property (nonatomic, strong) MPVolumeView *volumeView;
 @property (nonatomic, strong) UIPanGestureRecognizer *panDownGesture;
+@property (nonatomic, strong) UISwipeGestureRecognizer *artSwipeLeft;
+@property (nonatomic, strong) UISwipeGestureRecognizer *artSwipeRight;
 @property (nonatomic, strong) UIImage *cachedPlayIcon;
 @property (nonatomic, strong) UIImage *cachedPauseIcon;
 @property (nonatomic, strong) UIImage *cachedRepeatOffIcon;
@@ -1286,6 +1767,9 @@ static NSArray *GMParseLyricsString(NSString *raw, BOOL *outIsSynced) {
 @property (nonatomic, strong) UIImage *cachedShuffleOnIcon;
 @property (nonatomic, strong) UIImage *cachedLyricsOffIcon;
 @property (nonatomic, strong) UIImage *cachedLyricsOnIcon;
+@property (nonatomic, strong) UIImage *cachedTimerOffIcon;
+@property (nonatomic, strong) UIImage *cachedTimerOnIcon;
+@property (nonatomic, strong) UIImage *cachedMoreIcon;
 @property (nonatomic, strong) NSTimer *progressTimer;
 @property (nonatomic, assign) NSTimeInterval currentTimerInterval;
 @property (nonatomic, assign) BOOL isLyricsMode;
@@ -1328,6 +1812,7 @@ static NSArray *GMParseLyricsString(NSString *raw, BOOL *outIsSynced) {
         static UIImage *sPlay42 = nil, *sPause42 = nil, *sPlay21 = nil, *sPause21 = nil;
         static UIImage *sRepOff = nil, *sRepAll = nil, *sRepOne = nil;
         static UIImage *sShufOff = nil, *sShufOn = nil, *sLyrOff = nil, *sLyrOn = nil;
+        static UIImage *sTimerOff = nil, *sTimerOn = nil, *sMore = nil;
         if (!sPlay42) {
             UIColor *iconOffCol = [UIColor colorWithWhite:1.0f alpha:0.88f];
             UIColor *iconOnCol  = [UIColor colorWithWhite:0.08f alpha:1.0f];
@@ -1342,6 +1827,9 @@ static NSArray *GMParseLyricsString(NSString *raw, BOOL *outIsSynced) {
             sShufOn  = GMShuffleIcon(iconOnCol);
             sLyrOff  = GMLyricsIcon(iconOffCol);
             sLyrOn   = GMLyricsIcon(iconOnCol);
+            sTimerOff = GMTimerIcon(iconOffCol);
+            sTimerOn  = GMTimerIcon(iconOnCol);
+            sMore     = GMMoreDotsIcon(iconOffCol);
         }
         self.cachedPlayIcon        = sPlay42;
         self.cachedPauseIcon       = sPause42;
@@ -1354,6 +1842,9 @@ static NSArray *GMParseLyricsString(NSString *raw, BOOL *outIsSynced) {
         self.cachedShuffleOnIcon   = sShufOn;
         self.cachedLyricsOffIcon   = sLyrOff;
         self.cachedLyricsOnIcon    = sLyrOn;
+        self.cachedTimerOffIcon    = sTimerOff;
+        self.cachedTimerOnIcon     = sTimerOn;
+        self.cachedMoreIcon        = sMore;
         self.activeLyricIndex      = -1;
         self.lyricLabels           = [NSMutableArray array];
 
@@ -1441,26 +1932,46 @@ static NSArray *GMParseLyricsString(NSString *raw, BOOL *outIsSynced) {
 
         // 2. Top grabber pill (tap OR swipe down to dismiss) + subtle down-chevron button
         UIButton *grabberBtn = [UIButton buttonWithType:UIButtonTypeCustom];
-        grabberBtn.frame = CGRectMake((frame.size.width - 120.0f) * 0.5f, 0.0f, 120.0f, 26.0f);
+        grabberBtn.frame = CGRectMake((frame.size.width - 76.0f) * 0.5f, 0.0f, 76.0f, 26.0f);
         grabberBtn.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin;
         [grabberBtn addTarget:self action:@selector(onBackTapped) forControlEvents:UIControlEventTouchUpInside];
         [self.sheetView addSubview:grabberBtn];
 
-        UIView *grabber = [[UIView alloc] initWithFrame:CGRectMake((120.0f - 38.0f) * 0.5f, 8.0f, 38.0f, 4.5f)];
+        UIView *grabber = [[UIView alloc] initWithFrame:CGRectMake((76.0f - 38.0f) * 0.5f, 8.0f, 38.0f, 4.5f)];
         grabber.backgroundColor = [UIColor colorWithWhite:1.0f alpha:0.42f];
         grabber.layer.cornerRadius = 2.25f;
         grabber.userInteractionEnabled = NO;
         [grabberBtn addSubview:grabber];
 
         UIButton *backBtn = [UIButton buttonWithType:UIButtonTypeCustom];
-        backBtn.frame = CGRectMake(6.0f, 2.0f, 40.0f, 34.0f);
+        backBtn.frame = CGRectMake(6.0f, 2.0f, 38.0f, 34.0f);
         [backBtn setImage:GMBackChevronIcon() forState:UIControlStateNormal];
         [backBtn addTarget:self action:@selector(onBackTapped) forControlEvents:UIControlEventTouchUpInside];
         [self.sheetView addSubview:backBtn];
 
-        // Top-right Apple Music Lyrics toggle button (❝❞)
+        // Live Sleep Timer countdown pill (visible only while Sleep Timer is active)
+        self.sleepBadgeButton = [UIButton buttonWithType:UIButtonTypeCustom];
+        self.sleepBadgeButton.frame = CGRectMake(44.0f, 8.0f, 68.0f, 22.0f);
+        self.sleepBadgeButton.backgroundColor = [UIColor colorWithRed:0.98f green:0.14f blue:0.24f alpha:0.86f];
+        self.sleepBadgeButton.layer.cornerRadius = 11.0f;
+        self.sleepBadgeButton.titleLabel.font = [UIFont fontWithName:@"HelveticaNeue-Bold" size:11.0f];
+        [self.sleepBadgeButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+        [self.sleepBadgeButton addTarget:self action:@selector(onTimerTapped) forControlEvents:UIControlEventTouchUpInside];
+        self.sleepBadgeButton.hidden = YES;
+        [self.sheetView addSubview:self.sleepBadgeButton];
+
+        // Top-right Apple Music glass buttons: Sleep Timer, Lyrics (❝❞), More/Info (•••)
+        self.timerButton = [UIButton buttonWithType:UIButtonTypeCustom];
+        self.timerButton.frame = CGRectMake(frame.size.width - 114.0f, 4.0f, 30.0f, 30.0f);
+        self.timerButton.backgroundColor = [UIColor colorWithWhite:1.0f alpha:0.16f];
+        self.timerButton.layer.cornerRadius = 8.0f;
+        self.timerButton.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
+        [self.timerButton setImage:self.cachedTimerOffIcon forState:UIControlStateNormal];
+        [self.timerButton addTarget:self action:@selector(onTimerTapped) forControlEvents:UIControlEventTouchUpInside];
+        [self.sheetView addSubview:self.timerButton];
+
         self.lyricsButton = [UIButton buttonWithType:UIButtonTypeCustom];
-        self.lyricsButton.frame = CGRectMake(frame.size.width - 42.0f, 4.0f, 30.0f, 30.0f);
+        self.lyricsButton.frame = CGRectMake(frame.size.width - 78.0f, 4.0f, 30.0f, 30.0f);
         self.lyricsButton.backgroundColor = [UIColor colorWithWhite:1.0f alpha:0.16f];
         self.lyricsButton.layer.cornerRadius = 8.0f;
         self.lyricsButton.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
@@ -1468,15 +1979,24 @@ static NSArray *GMParseLyricsString(NSString *raw, BOOL *outIsSynced) {
         [self.lyricsButton addTarget:self action:@selector(onLyricsTapped) forControlEvents:UIControlEventTouchUpInside];
         [self.sheetView addSubview:self.lyricsButton];
 
+        self.moreButton = [UIButton buttonWithType:UIButtonTypeCustom];
+        self.moreButton.frame = CGRectMake(frame.size.width - 42.0f, 4.0f, 30.0f, 30.0f);
+        self.moreButton.backgroundColor = [UIColor colorWithWhite:1.0f alpha:0.16f];
+        self.moreButton.layer.cornerRadius = 8.0f;
+        self.moreButton.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
+        [self.moreButton setImage:self.cachedMoreIcon forState:UIControlStateNormal];
+        [self.moreButton addTarget:self action:@selector(onMoreTapped) forControlEvents:UIControlEventTouchUpInside];
+        [self.sheetView addSubview:self.moreButton];
+
         // Interactive Apple Music swipe/drag-down gesture
         self.panDownGesture = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handlePanDown:)];
         self.panDownGesture.delegate = self;
         self.panDownGesture.cancelsTouchesInView = YES;
         [self addGestureRecognizer:self.panDownGesture];
 
-        // 3. Floating rounded album artwork with GPU-fast shadowPath (+ tap to toggle lyrics)
+        // 3. Floating rounded album artwork with GPU-fast shadowPath (+ tap lyrics, swipe left/right skip!)
         CGFloat artSize = 204.0f;
-        self.artworkShadowView = [[UIView alloc] initWithFrame:CGRectMake((frame.size.width - artSize) * 0.5f, 28.0f, artSize, artSize)];
+        self.artworkShadowView = [[UIView alloc] initWithFrame:CGRectMake((frame.size.width - artSize) * 0.5f, 34.0f, artSize, artSize)];
         self.artworkShadowView.backgroundColor = [UIColor clearColor];
         self.artworkShadowView.layer.shadowColor = [UIColor blackColor].CGColor;
         self.artworkShadowView.layer.shadowOpacity = 0.45f;
@@ -1487,6 +2007,14 @@ static NSArray *GMParseLyricsString(NSString *raw, BOOL *outIsSynced) {
 
         UITapGestureRecognizer *artTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(onLyricsTapped)];
         [self.artworkShadowView addGestureRecognizer:artTap];
+
+        self.artSwipeLeft = [[UISwipeGestureRecognizer alloc] initWithTarget:self action:@selector(onArtSwipeLeft)];
+        self.artSwipeLeft.direction = UISwipeGestureRecognizerDirectionLeft;
+        [self.artworkShadowView addGestureRecognizer:self.artSwipeLeft];
+
+        self.artSwipeRight = [[UISwipeGestureRecognizer alloc] initWithTarget:self action:@selector(onArtSwipeRight)];
+        self.artSwipeRight.direction = UISwipeGestureRecognizerDirectionRight;
+        [self.artworkShadowView addGestureRecognizer:self.artSwipeRight];
 
         self.artworkImageView = [[UIImageView alloc] initWithFrame:self.artworkShadowView.bounds];
         self.artworkImageView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
@@ -1523,19 +2051,17 @@ static NSArray *GMParseLyricsString(NSString *raw, BOOL *outIsSynced) {
         self.lyricsEmptyLabel.hidden = YES;
         [self.lyricsContainer addSubview:self.lyricsEmptyLabel];
 
-        // 4. Song Title + Artist (left-aligned below artwork) + circular Repeat/Shuffle badges
-        self.titleLabel = [[UILabel alloc] initWithFrame:CGRectMake(24.0f, 248.0f, frame.size.width - 116.0f, 23.0f)];
-        self.titleLabel.backgroundColor = [UIColor clearColor];
+        // 4. Song Title + Artist (Marquee scrolling for long names + tap artist for Info/Jump)
+        self.titleLabel = [[GlassMarqueeLabel alloc] initWithFrame:CGRectMake(24.0f, 248.0f, frame.size.width - 116.0f, 23.0f)];
         self.titleLabel.textColor = [UIColor whiteColor];
         self.titleLabel.font = [UIFont fontWithName:@"HelveticaNeue-Bold" size:18.0f];
-        self.titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
         [self.sheetView addSubview:self.titleLabel];
 
-        self.artistLabel = [[UILabel alloc] initWithFrame:CGRectMake(24.0f, 271.0f, frame.size.width - 116.0f, 20.0f)];
-        self.artistLabel.backgroundColor = [UIColor clearColor];
+        self.artistLabel = [[GlassMarqueeLabel alloc] initWithFrame:CGRectMake(24.0f, 271.0f, frame.size.width - 116.0f, 20.0f)];
         self.artistLabel.textColor = [UIColor colorWithWhite:1.0f alpha:0.66f];
         self.artistLabel.font = [UIFont fontWithName:@"HelveticaNeue" size:15.0f];
-        self.artistLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+        UITapGestureRecognizer *artistTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(onMoreTapped)];
+        [self.artistLabel addGestureRecognizer:artistTap];
         [self.sheetView addSubview:self.artistLabel];
 
         self.repeatButton = [self makeCircleBadgeButtonWithFrame:CGRectMake(frame.size.width - 86.0f, 254.0f, 29.0f, 29.0f)
@@ -1630,6 +2156,9 @@ static NSArray *GMParseLyricsString(NSString *raw, BOOL *outIsSynced) {
                    name:UIApplicationDidEnterBackgroundNotification object:nil];
         [nc addObserver:self selector:@selector(onAppWillEnterForeground)
                    name:UIApplicationWillEnterForegroundNotification object:nil];
+        [nc addObserver:self selector:@selector(updateSleepTimerUI)
+                   name:kGMSleepTimerChangedNotification object:nil];
+        [self updateSleepTimerUI];
     }
     return self;
 }
@@ -1845,6 +2374,9 @@ static NSArray *GMParseLyricsString(NSString *raw, BOOL *outIsSynced) {
 - (void)startUpdating {
     self.isActiveOnScreen = YES;
     [self refreshAllAnimated:NO];
+    [self updateSleepTimerUI];
+    [self.titleLabel restartMarqueeIfNeeded];
+    [self.artistLabel restartMarqueeIfNeeded];
     [self startTimerIfPlaying];
 }
 
@@ -2212,7 +2744,7 @@ static NSArray *GMParseLyricsString(NSString *raw, BOOL *outIsSynced) {
             // Full Album Art mode
             CGFloat artSize = 204.0f;
             self.artworkShadowView.transform = CGAffineTransformIdentity;
-            self.artworkShadowView.frame = CGRectMake((w - artSize) * 0.5f, 28.0f, artSize, artSize);
+            self.artworkShadowView.frame = CGRectMake((w - artSize) * 0.5f, 34.0f, artSize, artSize);
             self.artworkShadowView.layer.shadowOpacity = 0.45f;
             self.artworkShadowView.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:CGRectMake(0.0f, 0.0f, artSize, artSize) cornerRadius:11.0f].CGPath;
             self.artworkImageView.layer.cornerRadius = 11.0f;
@@ -2267,6 +2799,7 @@ static NSArray *GMParseLyricsString(NSString *raw, BOOL *outIsSynced) {
 
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldReceiveTouch:(UITouch *)touch {
     if (gestureRecognizer == self.panDownGesture) {
+        if (self.modalOverlayView) return NO;
         UIView *v = touch.view;
         while (v && v != self) {
             if ([v isKindOfClass:[UISlider class]] || [v isKindOfClass:[MPVolumeView class]] ||
@@ -2444,7 +2977,342 @@ static NSArray *GMParseLyricsString(NSString *raw, BOOL *outIsSynced) {
 #pragma mark - Actions
 
 - (void)onBackTapped {
+    [self dismissModalSheetAnimated:NO];
     [self dismissToMiniPlayerWithVelocity:0.0f];
+}
+
+- (void)updateSleepTimerUI {
+    GMSleepTimerManager *mgr = [GMSleepTimerManager sharedManager];
+    BOOL active = [mgr isActive];
+    [self.timerButton setImage:(active ? self.cachedTimerOnIcon : self.cachedTimerOffIcon) forState:UIControlStateNormal];
+    self.timerButton.backgroundColor = active ? [UIColor colorWithWhite:1.0f alpha:0.94f]
+                                              : [UIColor colorWithWhite:1.0f alpha:0.16f];
+    if (active) {
+        NSString *badge = [mgr badgeText];
+        [self.sleepBadgeButton setTitle:badge forState:UIControlStateNormal];
+        self.sleepBadgeButton.hidden = NO;
+    } else {
+        self.sleepBadgeButton.hidden = YES;
+    }
+}
+
+- (void)dismissModalSheetAnimated:(BOOL)animated {
+    UIView *ov = self.modalOverlayView;
+    if (!ov) return;
+    self.modalOverlayView = nil;
+    if (!animated) {
+        [ov removeFromSuperview];
+        return;
+    }
+    UIView *card = [ov viewWithTag:9901];
+    GMFluidAnimate(0.24, ^{
+        ov.alpha = 0.0f;
+        if (card) card.transform = CGAffineTransformMakeTranslation(0.0f, card.bounds.size.height + 24.0f);
+    }, ^(BOOL finished) {
+        [ov removeFromSuperview];
+    });
+}
+
+- (void)onModalBackdropTapped {
+    [self dismissModalSheetAnimated:YES];
+}
+
+- (UIView *)presentDarkModalCardWithHeight:(CGFloat)cardH {
+    [self dismissModalSheetAnimated:NO];
+    CGRect b = self.sheetView.bounds;
+    UIView *ov = [[UIView alloc] initWithFrame:b];
+    ov.backgroundColor = [UIColor colorWithWhite:0.0f alpha:0.56f];
+    ov.alpha = 0.0f;
+    UIButton *bgDismiss = [UIButton buttonWithType:UIButtonTypeCustom];
+    bgDismiss.frame = b;
+    [bgDismiss addTarget:self action:@selector(onModalBackdropTapped) forControlEvents:UIControlEventTouchUpInside];
+    [ov addSubview:bgDismiss];
+
+    CGFloat pad = 12.0f;
+    CGFloat cardW = b.size.width - pad * 2.0f;
+    CGFloat maxH = b.size.height - 34.0f;
+    if (cardH > maxH) cardH = maxH;
+    UIView *card = [[UIView alloc] initWithFrame:CGRectMake(pad, b.size.height - cardH - 12.0f, cardW, cardH)];
+    card.tag = 9901;
+    card.backgroundColor = [UIColor colorWithRed:0.11f green:0.11f blue:0.13f alpha:0.97f];
+    card.layer.cornerRadius = 18.0f;
+    card.layer.borderWidth = 0.5f;
+    card.layer.borderColor = [UIColor colorWithWhite:1.0f alpha:0.16f].CGColor;
+    card.clipsToBounds = YES;
+    card.transform = CGAffineTransformMakeTranslation(0.0f, cardH + 24.0f);
+    [ov addSubview:card];
+
+    [self.sheetView addSubview:ov];
+    self.modalOverlayView = ov;
+    GMFluidAnimate(0.28, ^{
+        ov.alpha = 1.0f;
+        card.transform = CGAffineTransformIdentity;
+    }, nil);
+    return card;
+}
+
+- (UIButton *)makeSheetRowButtonWithFrame:(CGRect)frame title:(NSString *)title color:(UIColor *)color tag:(NSInteger)tag action:(SEL)action {
+    UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
+    btn.frame = frame;
+    btn.tag = tag;
+    btn.backgroundColor = [UIColor colorWithWhite:1.0f alpha:0.07f];
+    btn.layer.cornerRadius = 11.0f;
+    btn.titleLabel.font = [UIFont fontWithName:@"HelveticaNeue-Medium" size:14.5f];
+    [btn setTitle:title forState:UIControlStateNormal];
+    [btn setTitleColor:color forState:UIControlStateNormal];
+    [btn setTitleColor:[color colorWithAlphaComponent:0.55f] forState:UIControlStateHighlighted];
+    [btn addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
+    return btn;
+}
+
+- (void)onTimerTapped {
+    GMSleepTimerManager *mgr = [GMSleepTimerManager sharedManager];
+    BOOL active = [mgr isActive];
+    CGFloat cardH = active ? 326.0f : 278.0f;
+    UIView *card = [self presentDarkModalCardWithHeight:cardH];
+    CGFloat w = card.bounds.size.width;
+
+    UILabel *hdr = [[UILabel alloc] initWithFrame:CGRectMake(16.0f, 14.0f, w - 32.0f, 22.0f)];
+    hdr.backgroundColor = [UIColor clearColor];
+    hdr.textColor = [UIColor whiteColor];
+    hdr.font = [UIFont fontWithName:@"HelveticaNeue-Bold" size:16.0f];
+    hdr.text = @"Hẹn giờ tắt nhạc";
+    [card addSubview:hdr];
+
+    UILabel *sub = [[UILabel alloc] initWithFrame:CGRectMake(16.0f, 36.0f, w - 32.0f, 17.0f)];
+    sub.backgroundColor = [UIColor clearColor];
+    sub.textColor = active ? GMAppleMusicRed() : GMSecondaryGrayColor();
+    sub.font = [UIFont fontWithName:@"HelveticaNeue" size:12.5f];
+    sub.text = [mgr statusText];
+    [card addSubview:sub];
+
+    // 2x2 grid for 15 / 30 / 45 / 60 minutes
+    CGFloat padX = 14.0f, gap = 8.0f;
+    CGFloat halfW = floorf((float)((w - padX * 2.0f - gap) * 0.5f));
+    NSInteger mins[4] = { 15, 30, 45, 60 };
+    for (int i = 0; i < 4; i++) {
+        CGFloat x = (i % 2 == 0) ? padX : (padX + halfW + gap);
+        CGFloat y = 64.0f + (CGFloat)(i / 2) * (40.0f + gap);
+        NSString *t = [NSString stringWithFormat:@"%ld phút", (long)mins[i]];
+        UIButton *b = [self makeSheetRowButtonWithFrame:CGRectMake(x, y, halfW, 40.0f)
+                                                  title:t color:[UIColor whiteColor]
+                                                    tag:mins[i] action:@selector(onSleepPresetTapped:)];
+        [card addSubview:b];
+    }
+
+    CGFloat nextY = 64.0f + 2.0f * (40.0f + gap) + 2.0f;
+    UIButton *eotBtn = [self makeSheetRowButtonWithFrame:CGRectMake(padX, nextY, w - padX * 2.0f, 40.0f)
+                                                   title:@"Dừng khi hết bài này"
+                                                   color:[UIColor whiteColor]
+                                                     tag:-1 action:@selector(onSleepPresetTapped:)];
+    [card addSubview:eotBtn];
+    nextY += 48.0f;
+
+    if (active) {
+        UIButton *cancelTimer = [self makeSheetRowButtonWithFrame:CGRectMake(padX, nextY, w - padX * 2.0f, 40.0f)
+                                                            title:@"Hủy hẹn giờ"
+                                                            color:GMAppleMusicRed()
+                                                              tag:0 action:@selector(onSleepPresetTapped:)];
+        [card addSubview:cancelTimer];
+        nextY += 48.0f;
+    }
+
+    UIButton *closeBtn = [self makeSheetRowButtonWithFrame:CGRectMake(padX, nextY, w - padX * 2.0f, 38.0f)
+                                                     title:@"Đóng"
+                                                     color:[UIColor colorWithWhite:0.74f alpha:1.0f]
+                                                       tag:0 action:@selector(onModalBackdropTapped)];
+    closeBtn.backgroundColor = [UIColor colorWithWhite:1.0f alpha:0.04f];
+    [card addSubview:closeBtn];
+}
+
+- (void)onSleepPresetTapped:(UIButton *)btn {
+    GMSleepTimerManager *mgr = [GMSleepTimerManager sharedManager];
+    if (btn.tag == -1) {
+        [mgr startEndOfCurrentTrack];
+    } else if (btn.tag == 0) {
+        [mgr cancel];
+    } else {
+        [mgr startCountdownMinutes:btn.tag];
+    }
+    [self updateSleepTimerUI];
+    [self dismissModalSheetAnimated:YES];
+}
+
+- (void)onMoreTapped {
+    MPAVController *player = GMGetPlayer(self.ownerVC);
+    MPAVItem *avItem = (player && [player respondsToSelector:@selector(currentItem)]) ? [player currentItem] : nil;
+    MPMediaItem *mi = (avItem && [avItem respondsToSelector:@selector(mediaItem)]) ? [avItem mediaItem] : nil;
+
+    NSString *title = mi ? [mi valueForProperty:MPMediaItemPropertyTitle] : nil;
+    if (title.length == 0 && avItem && [avItem respondsToSelector:@selector(mainTitle)]) title = [avItem mainTitle];
+    NSString *artist = mi ? [mi valueForProperty:MPMediaItemPropertyArtist] : nil;
+    if (artist.length == 0 && avItem && [avItem respondsToSelector:@selector(artist)]) artist = [avItem artist];
+    NSString *album = mi ? [mi valueForProperty:MPMediaItemPropertyAlbumTitle] : nil;
+    NSString *genre = mi ? [mi valueForProperty:MPMediaItemPropertyGenre] : nil;
+    double dur = [self currentDurationForItem:avItem];
+
+    // Year + Format + Bitrate (100% safe iOS 6 KVC/MPMediaItem)
+    NSString *yearStr = @"";
+    if (mi) {
+        NSDate *rel = [mi valueForProperty:MPMediaItemPropertyReleaseDate];
+        if (rel) {
+            NSDateComponents *dc = [[NSCalendar currentCalendar] components:NSYearCalendarUnit fromDate:rel];
+            if (dc.year > 1900) yearStr = [NSString stringWithFormat:@"%ld", (long)dc.year];
+        }
+        if (yearStr.length == 0) {
+            @try {
+                id yObj = [mi valueForProperty:@"year"];
+                if ([yObj respondsToSelector:@selector(integerValue)] && [yObj integerValue] > 1900) {
+                    yearStr = [NSString stringWithFormat:@"%ld", (long)[yObj integerValue]];
+                }
+            } @catch (NSException *e) {}
+        }
+    }
+
+    NSString *fmtStr = @"";
+    if (mi) {
+        NSURL *assetURL = [mi valueForProperty:MPMediaItemPropertyAssetURL];
+        NSString *ext = assetURL ? [[assetURL pathExtension] uppercaseString] : nil;
+        NSInteger kbps = 0;
+        @try {
+            id brObj = [mi valueForProperty:@"bitRate"];
+            if ([brObj respondsToSelector:@selector(integerValue)]) kbps = [brObj integerValue];
+            if (kbps > 10000) kbps = kbps / 1000;
+        } @catch (NSException *e) {}
+        if (ext.length > 0 && kbps > 0) fmtStr = [NSString stringWithFormat:@"%@ · %ld kbps", ext, (long)kbps];
+        else if (ext.length > 0) fmtStr = ext;
+        else if (kbps > 0) fmtStr = [NSString stringWithFormat:@"%ld kbps", (long)kbps];
+    }
+
+    NSMutableArray *metaParts = [NSMutableArray array];
+    if (dur > 0.0) [metaParts addObject:GMFormatTime(dur, NO)];
+    if (genre.length > 0) [metaParts addObject:genre];
+    if (yearStr.length > 0) [metaParts addObject:yearStr];
+    if (fmtStr.length > 0) [metaParts addObject:fmtStr];
+    NSString *metaLine = (metaParts.count > 0) ? [metaParts componentsJoinedByString:@" · "] : @"Chưa có thông tin chi tiết";
+
+    BOOL hasAlbum = (album.length > 0 || (mi && [mi valueForProperty:MPMediaItemPropertyAlbumPersistentID] != nil));
+    BOOL hasArtist = (artist.length > 0 || (mi && [mi valueForProperty:MPMediaItemPropertyArtistPersistentID] != nil));
+
+    CGFloat cardH = 210.0f + (hasAlbum ? 48.0f : 0.0f) + (hasArtist ? 48.0f : 0.0f);
+    UIView *card = [self presentDarkModalCardWithHeight:cardH];
+    CGFloat w = card.bounds.size.width;
+    CGFloat padX = 14.0f;
+
+    // Header: mini art + title + artist + album + technical meta
+    UIImageView *miniArt = [[UIImageView alloc] initWithFrame:CGRectMake(padX, 14.0f, 52.0f, 52.0f)];
+    miniArt.image = self.artworkImageView.image ? self.artworkImageView.image : GMFallbackArtwork();
+    miniArt.contentMode = UIViewContentModeScaleAspectFill;
+    miniArt.layer.cornerRadius = 8.0f;
+    miniArt.clipsToBounds = YES;
+    [card addSubview:miniArt];
+
+    CGFloat tx = padX + 62.0f;
+    CGFloat tw = w - tx - padX;
+    UILabel *tLbl = [[UILabel alloc] initWithFrame:CGRectMake(tx, 14.0f, tw, 20.0f)];
+    tLbl.backgroundColor = [UIColor clearColor];
+    tLbl.textColor = [UIColor whiteColor];
+    tLbl.font = [UIFont fontWithName:@"HelveticaNeue-Bold" size:15.0f];
+    tLbl.text = (title.length > 0) ? title : @"Không phát";
+    [card addSubview:tLbl];
+
+    UILabel *aLbl = [[UILabel alloc] initWithFrame:CGRectMake(tx, 35.0f, tw, 17.0f)];
+    aLbl.backgroundColor = [UIColor clearColor];
+    aLbl.textColor = GMAppleMusicRed();
+    aLbl.font = [UIFont fontWithName:@"HelveticaNeue-Medium" size:13.0f];
+    aLbl.text = (artist.length > 0) ? artist : @"Không rõ nghệ sĩ";
+    [card addSubview:aLbl];
+
+    UILabel *albLbl = [[UILabel alloc] initWithFrame:CGRectMake(tx, 52.0f, tw, 16.0f)];
+    albLbl.backgroundColor = [UIColor clearColor];
+    albLbl.textColor = GMSecondaryGrayColor();
+    albLbl.font = [UIFont fontWithName:@"HelveticaNeue" size:12.0f];
+    albLbl.text = (album.length > 0) ? album : @"Đĩa đơn";
+    [card addSubview:albLbl];
+
+    UILabel *mLbl = [[UILabel alloc] initWithFrame:CGRectMake(padX, 76.0f, w - padX * 2.0f, 18.0f)];
+    mLbl.backgroundColor = [UIColor clearColor];
+    mLbl.textColor = [UIColor colorWithWhite:0.72f alpha:1.0f];
+    mLbl.font = [UIFont fontWithName:@"HelveticaNeue" size:12.0f];
+    mLbl.text = metaLine;
+    [card addSubview:mLbl];
+
+    CGFloat y = 104.0f;
+    if (hasAlbum) {
+        UIButton *goAlb = [self makeSheetRowButtonWithFrame:CGRectMake(padX, y, w - padX * 2.0f, 40.0f)
+                                                      title:@"Đi tới Album"
+                                                      color:GMAppleMusicRed()
+                                                        tag:1 action:@selector(onJumpCollectionTapped:)];
+        [card addSubview:goAlb];
+        y += 48.0f;
+    }
+    if (hasArtist) {
+        UIButton *goArt = [self makeSheetRowButtonWithFrame:CGRectMake(padX, y, w - padX * 2.0f, 40.0f)
+                                                      title:@"Đi tới Nghệ sĩ"
+                                                      color:GMAppleMusicRed()
+                                                        tag:2 action:@selector(onJumpCollectionTapped:)];
+        [card addSubview:goArt];
+        y += 48.0f;
+    }
+
+    NSString *timerRowTitle = [[GMSleepTimerManager sharedManager] isActive]
+        ? [NSString stringWithFormat:@"Hẹn giờ tắt nhạc (%@)", [[GMSleepTimerManager sharedManager] badgeText]]
+        : @"Hẹn giờ tắt nhạc";
+    UIButton *timerRow = [self makeSheetRowButtonWithFrame:CGRectMake(padX, y, w - padX * 2.0f, 40.0f)
+                                                     title:timerRowTitle
+                                                     color:[UIColor whiteColor]
+                                                       tag:0 action:@selector(onTimerTapped)];
+    [card addSubview:timerRow];
+    y += 48.0f;
+
+    UIButton *closeBtn = [self makeSheetRowButtonWithFrame:CGRectMake(padX, y, w - padX * 2.0f, 38.0f)
+                                                     title:@"Đóng"
+                                                     color:[UIColor colorWithWhite:0.74f alpha:1.0f]
+                                                       tag:0 action:@selector(onModalBackdropTapped)];
+    closeBtn.backgroundColor = [UIColor colorWithWhite:1.0f alpha:0.04f];
+    [card addSubview:closeBtn];
+}
+
+- (void)onJumpCollectionTapped:(UIButton *)btn {
+    BOOL isAlbum = (btn.tag == 1);
+    MPAVController *player = GMGetPlayer(self.ownerVC);
+    MPAVItem *avItem = (player && [player respondsToSelector:@selector(currentItem)]) ? [player currentItem] : nil;
+    MPMediaItem *mi = (avItem && [avItem respondsToSelector:@selector(mediaItem)]) ? [avItem mediaItem] : nil;
+    NSNumber *pid = mi ? [mi valueForProperty:(isAlbum ? MPMediaItemPropertyAlbumPersistentID : MPMediaItemPropertyArtistPersistentID)] : nil;
+    NSString *name = mi ? [mi valueForProperty:(isAlbum ? MPMediaItemPropertyAlbumTitle : MPMediaItemPropertyArtist)] : nil;
+
+    UITabBarController *tbc = gMiniPlayer ? gMiniPlayer.ownerTabBarVC : self.ownerVC.tabBarController;
+    [self dismissModalSheetAnimated:NO];
+    [self finishPopToMusicList];
+    if (tbc) {
+        GMNavigateToLibraryCollection(tbc, isAlbum, pid, name);
+    }
+}
+
+- (void)animateArtworkSwipeDirection:(CGFloat)dir {
+    if (self.isLyricsMode) return;
+    [UIView animateWithDuration:0.12 delay:0.0 options:UIViewAnimationOptionCurveEaseOut animations:^{
+        self.artworkShadowView.transform = CGAffineTransformMakeTranslation(dir * 26.0f, 0.0f);
+        self.artworkShadowView.alpha = 0.72f;
+    } completion:^(BOOL finished) {
+        self.artworkShadowView.transform = CGAffineTransformMakeTranslation(-dir * 18.0f, 0.0f);
+        GMFluidAnimate(0.24, ^{
+            self.artworkShadowView.transform = CGAffineTransformIdentity;
+            self.artworkShadowView.alpha = 1.0f;
+        }, nil);
+    }];
+}
+
+- (void)onArtSwipeLeft {
+    if (self.isLyricsMode || self.modalOverlayView) return;
+    [self animateArtworkSwipeDirection:-1.0f];
+    [self onNextTapped];
+}
+
+- (void)onArtSwipeRight {
+    if (self.isLyricsMode || self.modalOverlayView) return;
+    [self animateArtworkSwipeDirection:1.0f];
+    [self onPrevTapped];
 }
 
 - (void)onPlayPauseTapped {
@@ -2581,13 +3449,11 @@ static UIControl *GMFindNowPlayingButtonInView(UIView *root) {
         self.artworkView.image = GMFallbackArtwork();
         [self.pillView addSubview:self.artworkView];
 
-        // Bold white track title
-        self.titleLabel = [[UILabel alloc] initWithFrame:CGRectMake(53.0f, 14.0f, initial.size.width - 144.0f, 22.0f)];
+        // Bold white track title (Marquee scrolling for long song names)
+        self.titleLabel = [[GlassMarqueeLabel alloc] initWithFrame:CGRectMake(53.0f, 14.0f, initial.size.width - 144.0f, 22.0f)];
         self.titleLabel.autoresizingMask = UIViewAutoresizingFlexibleWidth;
-        self.titleLabel.backgroundColor = [UIColor clearColor];
         self.titleLabel.textColor = [UIColor whiteColor];
         self.titleLabel.font = [UIFont fontWithName:@"HelveticaNeue-Bold" size:14.5f];
-        self.titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
         [self.pillView addSubview:self.titleLabel];
 
         // Crisp white Play/Pause + Next controls
@@ -2617,6 +3483,17 @@ static UIControl *GMFindNowPlayingButtonInView(UIView *root) {
         self.panUpGesture.delegate = self;
         [self.pillView addGestureRecognizer:self.panUpGesture];
 
+        // Swipe left/right on Mini Player to skip Next / Previous
+        self.swipeLeftGesture = [[UISwipeGestureRecognizer alloc] initWithTarget:self action:@selector(onMiniSwipeLeft)];
+        self.swipeLeftGesture.direction = UISwipeGestureRecognizerDirectionLeft;
+        self.swipeLeftGesture.delegate = self;
+        [self.pillView addGestureRecognizer:self.swipeLeftGesture];
+
+        self.swipeRightGesture = [[UISwipeGestureRecognizer alloc] initWithTarget:self action:@selector(onMiniSwipeRight)];
+        self.swipeRightGesture.direction = UISwipeGestureRecognizerDirectionRight;
+        self.swipeRightGesture.delegate = self;
+        [self.pillView addGestureRecognizer:self.swipeRightGesture];
+
         NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
         [nc addObserver:self selector:@selector(onPlaybackNotification:)
                    name:@"MPAVControllerItemChangedNotification" object:nil];
@@ -2631,6 +3508,8 @@ static UIControl *GMFindNowPlayingButtonInView(UIView *root) {
 - (void)dealloc {
     self.tapGesture.delegate = nil;
     self.panUpGesture.delegate = nil;
+    self.swipeLeftGesture.delegate = nil;
+    self.swipeRightGesture.delegate = nil;
     [[NSNotificationCenter defaultCenter] removeObserver:self];
 }
 
@@ -2802,6 +3681,38 @@ static UIControl *GMFindNowPlayingButtonInView(UIView *root) {
         if ([player respondsToSelector:@selector(pause)]) [player pause];
     } else {
         if ([player respondsToSelector:@selector(play)]) [player play];
+    }
+    [self refreshContent];
+}
+
+- (void)animateMiniSwipeDirection:(CGFloat)dir {
+    [UIView animateWithDuration:0.10 delay:0.0 options:UIViewAnimationOptionCurveEaseOut animations:^{
+        self.artworkView.transform = CGAffineTransformMakeTranslation(dir * 12.0f, 0.0f);
+        self.titleLabel.transform = CGAffineTransformMakeTranslation(dir * 14.0f, 0.0f);
+    } completion:^(BOOL finished) {
+        self.artworkView.transform = CGAffineTransformMakeTranslation(-dir * 8.0f, 0.0f);
+        self.titleLabel.transform = CGAffineTransformMakeTranslation(-dir * 10.0f, 0.0f);
+        GMFluidAnimate(0.20, ^{
+            self.artworkView.transform = CGAffineTransformIdentity;
+            self.titleLabel.transform = CGAffineTransformIdentity;
+        }, nil);
+    }];
+}
+
+- (void)onMiniSwipeLeft {
+    [self animateMiniSwipeDirection:-1.0f];
+    [self onMiniNextTapped];
+}
+
+- (void)onMiniSwipeRight {
+    [self animateMiniSwipeDirection:1.0f];
+    MPAVController *player = GMGetPlayer(nil);
+    if (!player) return;
+    double cur = [player respondsToSelector:@selector(currentTime)] ? [player currentTime] : 0.0;
+    if (cur > 3.0 && [player respondsToSelector:@selector(setCurrentTime:)]) {
+        [player setCurrentTime:0.0];
+    } else if ([player respondsToSelector:@selector(changePlaybackIndexBy:)]) {
+        [player changePlaybackIndexBy:-1];
     }
     [self refreshContent];
 }
@@ -4798,7 +5709,7 @@ static void GMStyleAlbumHeaderSubviews(UIView *container, BOOL *foundLabelOut, B
 }
 
 static void GMStyleAlbumHeaderView(UIView *hdr, UITableView *tv) {
-    if (!hdr || hdr.bounds.size.width < 200.0f || hdr.bounds.size.height < 70.0f) return;
+    if (!hdr || hdr.tag == kGlassPlaylistHdrTag || hdr.bounds.size.width < 200.0f || hdr.bounds.size.height < 70.0f) return;
     if ([hdr isKindOfClass:[UISearchBar class]] || [hdr isKindOfClass:[UITableViewCell class]]) return;
 
     // If hdr is a wrapper containing UISearchBar + actual album header, style only the album header child
@@ -4912,17 +5823,43 @@ static void GMStyleAlbumHeaderView(UIView *hdr, UITableView *tv) {
                 if (art.length == 0) art = [item valueForProperty:MPMediaItemPropertyArtist];
                 NSInteger rows = tv ? [tv numberOfRowsInSection:0] : 0;
                 NSString *gen = [item valueForProperty:MPMediaItemPropertyGenre];
-                NSString *meta = @"";
-                if (rows > 0 && gen.length > 0) {
-                    meta = [NSString stringWithFormat:@"%@ • %ld bài hát", gen, (long)rows];
-                } else if (rows > 0) {
-                    meta = [NSString stringWithFormat:@"%ld bài hát", (long)rows];
-                } else if (gen.length > 0) {
-                    meta = gen;
+
+                // Compute & cache exact album total duration + track count once per albumPID
+                static const char kGMAlbumStatsKey = 0;
+                static const char kGMAlbumStatsPIDKey = 0;
+                NSNumber *albPID = [item valueForProperty:MPMediaItemPropertyAlbumPersistentID];
+                NSString *cachedMeta = (NSString *)objc_getAssociatedObject(hdr, &kGMAlbumStatsKey);
+                NSNumber *cachedPID = (NSNumber *)objc_getAssociatedObject(hdr, &kGMAlbumStatsPIDKey);
+                if (!cachedMeta || (albPID && (!cachedPID || ![cachedPID isEqualToNumber:albPID]))) {
+                    NSInteger trackCount = rows;
+                    double totalDur = 0.0;
+                    if (albPID) {
+                        MPMediaPropertyPredicate *pred = [MPMediaPropertyPredicate predicateWithValue:albPID
+                                                                                          forProperty:MPMediaItemPropertyAlbumPersistentID];
+                        MPMediaQuery *q = [MPMediaQuery songsQuery];
+                        [q addFilterPredicate:pred];
+                        NSArray *qItems = q.items;
+                        if (qItems.count > 0) {
+                            trackCount = (NSInteger)qItems.count;
+                            for (MPMediaItem *it in qItems) {
+                                totalDur += [[it valueForProperty:MPMediaItemPropertyPlaybackDuration] doubleValue];
+                            }
+                        }
+                    }
+                    NSString *durStr = GMFormatDurationSummary(totalDur);
+                    NSMutableArray *parts = [NSMutableArray array];
+                    if (gen.length > 0) [parts addObject:gen];
+                    if (trackCount > 0) [parts addObject:[NSString stringWithFormat:@"%ld bài hát", (long)trackCount]];
+                    if (durStr.length > 0) [parts addObject:durStr];
+                    cachedMeta = (parts.count > 0) ? [parts componentsJoinedByString:@" · "] : @"";
+                    objc_setAssociatedObject(hdr, &kGMAlbumStatsKey, cachedMeta, OBJC_ASSOCIATION_COPY_NONATOMIC);
+                    if (albPID) {
+                        objc_setAssociatedObject(hdr, &kGMAlbumStatsPIDKey, albPID, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                    }
                 }
                 tLbl.text = alb ? alb : @"";
                 aLbl.text = art ? art : @"";
-                mLbl.text = meta;
+                mLbl.text = cachedMeta ? cachedMeta : @"";
             }
 
             // Keep any real Shuffle UIButton above infoBox so it stays tappable and visible
@@ -4938,7 +5875,7 @@ static void GMStyleAlbumHeaderView(UIView *hdr, UITableView *tv) {
 static void GMInspectTableForAlbumHeader(UITableView *tv) {
     if (!tv) return;
     UIView *th = tv.tableHeaderView;
-    if (th && ![th isKindOfClass:[UISearchBar class]]) {
+    if (th && th.tag != kGlassPlaylistHdrTag && ![th isKindOfClass:[UISearchBar class]]) {
         if (th.bounds.size.height >= 70.0f && th.bounds.size.height <= 220.0f) {
             // Check if tableHeaderView is a container holding UISearchBar + AlbumHeader
             BOOL hasSearchChild = NO;
@@ -6097,6 +7034,479 @@ static void GMStyleCustomizeSubviews(UIView *root) {
 
 %end
 
+// ============================================================================
+// Playlist Stats Header + A-Z Alphabet Grouped View (Vietnamese-Aware)
+// ============================================================================
+static NSString *const kGMPlaylistAZPrefKey = @"Music18PlaylistAZEnabled";
+
+static BOOL GMIsPlaylistAZEnabled(void) {
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    if ([ud objectForKey:kGMPlaylistAZPrefKey] == nil) return YES;
+    return [ud boolForKey:kGMPlaylistAZPrefKey];
+}
+
+static void GMSetPlaylistAZEnabled(BOOL enabled) {
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    [ud setBool:enabled forKey:kGMPlaylistAZPrefKey];
+    [ud synchronize];
+}
+
+static NSString *GMBucketLetterForTitle(NSString *title) {
+    if (title.length == 0) return @"#";
+    NSString *trimmed = [title stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (trimmed.length == 0) return @"#";
+    unichar ch0 = [trimmed characterAtIndex:0];
+    if (ch0 == 0x0110 || ch0 == 0x0111) return @"D"; // Vietnamese Đ / đ -> D
+    NSString *first = [trimmed substringToIndex:1];
+    NSString *folded = [first stringByFoldingWithOptions:(NSDiacriticInsensitiveSearch | NSCaseInsensitiveSearch)
+                                                  locale:[NSLocale currentLocale]];
+    if (folded.length == 0) return @"#";
+    unichar fc = [[folded uppercaseString] characterAtIndex:0];
+    if (fc >= 'A' && fc <= 'Z') {
+        return [NSString stringWithCharacters:&fc length:1];
+    }
+    return @"#";
+}
+
+static MPMediaPlaylist *GMMatchingPlaylistForVC(UIViewController *vc) {
+    if (!vc || !vc.navigationController) return nil;
+    NSArray *stack = vc.navigationController.viewControllers;
+    if (stack.count < 2) return nil;
+    UIViewController *rootVC = [stack objectAtIndex:0];
+    NSString *rootCls = NSStringFromClass([rootVC class]);
+    NSString *rootTabTitle = rootVC.tabBarItem.title ? rootVC.tabBarItem.title : @"";
+    BOOL inPlaylistsTab = ([rootCls rangeOfString:@"Playlist" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                           [rootTabTitle rangeOfString:@"DS bài" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                           [rootTabTitle rangeOfString:@"Playlist" options:NSCaseInsensitiveSearch].location != NSNotFound);
+    if (!inPlaylistsTab) return nil;
+
+    NSString *vcCls = NSStringFromClass([vc class]);
+    if ([vcCls rangeOfString:@"Album" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+        [vcCls rangeOfString:@"Artist" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+        [vcCls rangeOfString:@"NowPlaying" options:NSCaseInsensitiveSearch].location != NSNotFound) {
+        return nil;
+    }
+
+    NSString *navTitle = vc.navigationItem.title;
+    if (navTitle.length == 0) navTitle = vc.title;
+    if (navTitle.length == 0) return nil;
+
+    MPMediaQuery *q = [MPMediaQuery playlistsQuery];
+    for (MPMediaPlaylist *pl in q.collections) {
+        NSString *name = [pl valueForProperty:MPMediaPlaylistPropertyName];
+        if (name && [name isEqualToString:navTitle]) {
+            return pl;
+        }
+    }
+    return nil;
+}
+
+@interface GlassAZEntry : NSObject
+@property (nonatomic, strong) MPMediaItem *item;
+@property (nonatomic, copy) NSString *title;
+@property (nonatomic, copy) NSString *artist;
+@property (nonatomic, assign) NSInteger origIndex;
+@end
+
+@implementation GlassAZEntry
+@end
+
+@interface GlassPlaylistAZOverlayView : UIView <UITableViewDataSource, UITableViewDelegate>
+@property (nonatomic, assign) UIViewController *ownerVC;
+@property (nonatomic, assign) UITableView *nativeTableView;
+@property (nonatomic, copy) NSString *playlistName;
+@property (nonatomic, strong) UITableView *tableView;
+@property (nonatomic, strong) UILabel *statsLabel;
+@property (nonatomic, strong) UIButton *azToggleBtn;
+@property (nonatomic, strong) UIButton *editBtn;
+@property (nonatomic, strong) NSMutableArray *sectionTitles;
+@property (nonatomic, strong) NSMutableArray *sectionEntries;
+@property (nonatomic, assign) NSInteger totalItemCount;
+@property (nonatomic, copy) NSString *statsSummaryText;
+- (id)initWithFrame:(CGRect)frame ownerVC:(UIViewController *)vc nativeTable:(UITableView *)nativeTV playlistName:(NSString *)name;
+- (void)reloadFromPlaylist:(MPMediaPlaylist *)pl;
+- (void)syncVisibilityAndNativeHeader;
+@end
+
+@implementation GlassPlaylistAZOverlayView
+
+- (id)initWithFrame:(CGRect)frame ownerVC:(UIViewController *)vc nativeTable:(UITableView *)nativeTV playlistName:(NSString *)name {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.tag = kGlassAZOverlayTag;
+        self.ownerVC = vc;
+        self.nativeTableView = nativeTV;
+        self.playlistName = name;
+        self.backgroundColor = [UIColor blackColor];
+        self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        self.sectionTitles = [NSMutableArray array];
+        self.sectionEntries = [NSMutableArray array];
+
+        self.tableView = [[UITableView alloc] initWithFrame:self.bounds style:UITableViewStylePlain];
+        self.tableView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        self.tableView.backgroundColor = [UIColor blackColor];
+        self.tableView.separatorStyle = UITableViewCellSeparatorStyleNone;
+        self.tableView.rowHeight = 54.0f;
+        self.tableView.dataSource = self;
+        self.tableView.delegate = self;
+        self.tableView.contentInset = UIEdgeInsetsMake(0.0f, 0.0f, 64.0f, 0.0f);
+        [self addSubview:self.tableView];
+
+        // Header: Stats + Sửa / Gốc pills + Phát / Xáo trộn pills
+        CGFloat w = MAX(320.0f, frame.size.width);
+        UIView *hdr = [[UIView alloc] initWithFrame:CGRectMake(0.0f, 0.0f, w, 86.0f)];
+        hdr.tag = kGlassPlaylistHdrTag;
+        hdr.backgroundColor = [UIColor blackColor];
+
+        self.statsLabel = [[UILabel alloc] initWithFrame:CGRectMake(14.0f, 8.0f, w - 134.0f, 22.0f)];
+        self.statsLabel.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+        self.statsLabel.backgroundColor = [UIColor clearColor];
+        self.statsLabel.textColor = GMSecondaryGrayColor();
+        self.statsLabel.font = [UIFont fontWithName:@"HelveticaNeue-Medium" size:12.5f];
+        [hdr addSubview:self.statsLabel];
+
+        self.editBtn = [UIButton buttonWithType:UIButtonTypeCustom];
+        self.editBtn.frame = CGRectMake(w - 114.0f, 6.0f, 46.0f, 26.0f);
+        self.editBtn.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
+        self.editBtn.backgroundColor = GMDarkSurfaceColor();
+        self.editBtn.layer.cornerRadius = 13.0f;
+        self.editBtn.titleLabel.font = [UIFont fontWithName:@"HelveticaNeue-Medium" size:12.0f];
+        [self.editBtn setTitle:@"Sửa" forState:UIControlStateNormal];
+        [self.editBtn setTitleColor:[UIColor colorWithWhite:0.86f alpha:1.0f] forState:UIControlStateNormal];
+        [self.editBtn addTarget:self action:@selector(onOpenNativeEdit) forControlEvents:UIControlEventTouchUpInside];
+        [hdr addSubview:self.editBtn];
+
+        self.azToggleBtn = [UIButton buttonWithType:UIButtonTypeCustom];
+        self.azToggleBtn.frame = CGRectMake(w - 62.0f, 6.0f, 50.0f, 26.0f);
+        self.azToggleBtn.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
+        self.azToggleBtn.backgroundColor = [UIColor colorWithRed:0.98f green:0.14f blue:0.24f alpha:0.22f];
+        self.azToggleBtn.layer.cornerRadius = 13.0f;
+        self.azToggleBtn.layer.borderWidth = 0.5f;
+        self.azToggleBtn.layer.borderColor = [GMAppleMusicRed() colorWithAlphaComponent:0.55f].CGColor;
+        self.azToggleBtn.titleLabel.font = [UIFont fontWithName:@"HelveticaNeue-Bold" size:12.0f];
+        [self.azToggleBtn setTitle:@"A–Z" forState:UIControlStateNormal];
+        [self.azToggleBtn setTitleColor:GMAppleMusicRed() forState:UIControlStateNormal];
+        [self.azToggleBtn addTarget:self action:@selector(onToggleAZMode) forControlEvents:UIControlEventTouchUpInside];
+        [hdr addSubview:self.azToggleBtn];
+
+        CGFloat padX = 12.0f, gap = 10.0f;
+        CGFloat btnW = floorf((float)((w - padX * 2.0f - gap) * 0.5f));
+        UIButton *playBtn = [UIButton buttonWithType:UIButtonTypeCustom];
+        playBtn.frame = CGRectMake(padX, 40.0f, btnW, 38.0f);
+        playBtn.backgroundColor = GMDarkSurfaceColor();
+        playBtn.layer.cornerRadius = 9.0f;
+        playBtn.titleLabel.font = [UIFont fontWithName:@"HelveticaNeue-Bold" size:14.5f];
+        [playBtn setTitle:@" Phát" forState:UIControlStateNormal];
+        [playBtn setTitleColor:GMAppleMusicRed() forState:UIControlStateNormal];
+        [playBtn setImage:GMPlayIconTinted(13.0f, GMAppleMusicRed()) forState:UIControlStateNormal];
+        [playBtn addTarget:self action:@selector(onAZPlayTapped) forControlEvents:UIControlEventTouchUpInside];
+        [hdr addSubview:playBtn];
+
+        UIButton *shufBtn = [UIButton buttonWithType:UIButtonTypeCustom];
+        shufBtn.frame = CGRectMake(padX + btnW + gap, 40.0f, btnW, 38.0f);
+        shufBtn.backgroundColor = GMDarkSurfaceColor();
+        shufBtn.layer.cornerRadius = 9.0f;
+        shufBtn.titleLabel.font = [UIFont fontWithName:@"HelveticaNeue-Bold" size:14.5f];
+        [shufBtn setTitle:@" Xáo trộn" forState:UIControlStateNormal];
+        [shufBtn setTitleColor:GMAppleMusicRed() forState:UIControlStateNormal];
+        [shufBtn setImage:GMShuffleIcon(GMAppleMusicRed()) forState:UIControlStateNormal];
+        [shufBtn addTarget:self action:@selector(onAZShuffleTapped) forControlEvents:UIControlEventTouchUpInside];
+        [hdr addSubview:shufBtn];
+
+        self.tableView.tableHeaderView = hdr;
+    }
+    return self;
+}
+
+- (void)dealloc {
+    self.tableView.dataSource = nil;
+    self.tableView.delegate = nil;
+}
+
+- (void)reloadFromPlaylist:(MPMediaPlaylist *)pl {
+    [self.sectionTitles removeAllObjects];
+    [self.sectionEntries removeAllObjects];
+
+    NSArray *items = pl ? pl.items : nil;
+    self.totalItemCount = (NSInteger)items.count;
+
+    double totalDur = 0.0;
+    NSMutableDictionary *buckets = [NSMutableDictionary dictionary];
+    for (NSUInteger i = 0; i < items.count; i++) {
+        MPMediaItem *it = [items objectAtIndex:i];
+        totalDur += [[it valueForProperty:MPMediaItemPropertyPlaybackDuration] doubleValue];
+        NSString *t = [it valueForProperty:MPMediaItemPropertyTitle];
+        NSString *a = [it valueForProperty:MPMediaItemPropertyArtist];
+        if (!t) t = @"";
+        if (!a) a = @"";
+
+        GlassAZEntry *entry = [[GlassAZEntry alloc] init];
+        entry.item = it;
+        entry.title = t;
+        entry.artist = a;
+        entry.origIndex = (NSInteger)i;
+
+        NSString *letter = GMBucketLetterForTitle(t);
+        NSMutableArray *arr = [buckets objectForKey:letter];
+        if (!arr) {
+            arr = [NSMutableArray array];
+            [buckets setObject:arr forKey:letter];
+        }
+        [arr addObject:entry];
+    }
+
+    NSString *durStr = GMFormatDurationSummary(totalDur);
+    if (self.totalItemCount > 0 && durStr.length > 0) {
+        self.statsSummaryText = [NSString stringWithFormat:@"%ld bài hát · %@", (long)self.totalItemCount, durStr];
+    } else if (self.totalItemCount > 0) {
+        self.statsSummaryText = [NSString stringWithFormat:@"%ld bài hát", (long)self.totalItemCount];
+    } else {
+        self.statsSummaryText = @"0 bài hát";
+    }
+    self.statsLabel.text = self.statsSummaryText;
+
+    // Sort section keys A..Z then #
+    NSArray *sortedKeys = [[buckets allKeys] sortedArrayUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
+        BOOL aHash = [a isEqualToString:@"#"];
+        BOOL bHash = [b isEqualToString:@"#"];
+        if (aHash && !bHash) return NSOrderedDescending;
+        if (!aHash && bHash) return NSOrderedAscending;
+        return [a compare:b];
+    }];
+
+    for (NSString *key in sortedKeys) {
+        NSMutableArray *arr = [buckets objectForKey:key];
+        [arr sortUsingComparator:^NSComparisonResult(GlassAZEntry *e1, GlassAZEntry *e2) {
+            return [e1.title localizedCaseInsensitiveCompare:e2.title];
+        }];
+        [self.sectionTitles addObject:key];
+        [self.sectionEntries addObject:arr];
+    }
+
+    [self.tableView reloadData];
+    [self syncVisibilityAndNativeHeader];
+}
+
+- (void)installNativeStatsHeader {
+    UITableView *ntv = self.nativeTableView;
+    if (!ntv) return;
+    if (ntv.tableHeaderView && ntv.tableHeaderView.tag != kGlassPlaylistHdrTag) return;
+
+    CGFloat w = MAX(320.0f, ntv.bounds.size.width);
+    UIView *hdr = ntv.tableHeaderView;
+    if (!hdr || hdr.tag != kGlassPlaylistHdrTag) {
+        hdr = [[UIView alloc] initWithFrame:CGRectMake(0.0f, 0.0f, w, 34.0f)];
+        hdr.tag = kGlassPlaylistHdrTag;
+        hdr.backgroundColor = [UIColor blackColor];
+
+        UILabel *lbl = [[UILabel alloc] initWithFrame:CGRectMake(14.0f, 6.0f, w - 84.0f, 22.0f)];
+        lbl.tag = 301;
+        lbl.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+        lbl.backgroundColor = [UIColor clearColor];
+        lbl.textColor = GMSecondaryGrayColor();
+        lbl.font = [UIFont fontWithName:@"HelveticaNeue-Medium" size:12.5f];
+        [hdr addSubview:lbl];
+
+        UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
+        btn.tag = 302;
+        btn.frame = CGRectMake(w - 64.0f, 4.0f, 52.0f, 26.0f);
+        btn.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
+        btn.backgroundColor = GMDarkSurfaceColor();
+        btn.layer.cornerRadius = 13.0f;
+        btn.titleLabel.font = [UIFont fontWithName:@"HelveticaNeue-Bold" size:12.0f];
+        [btn setTitle:@"A–Z" forState:UIControlStateNormal];
+        [btn setTitleColor:[UIColor colorWithWhite:0.86f alpha:1.0f] forState:UIControlStateNormal];
+        [btn addTarget:self action:@selector(onToggleAZMode) forControlEvents:UIControlEventTouchUpInside];
+        [hdr addSubview:btn];
+
+        ntv.tableHeaderView = hdr;
+    }
+    UILabel *lbl = (UILabel *)[hdr viewWithTag:301];
+    if (lbl) lbl.text = self.statsSummaryText ? self.statsSummaryText : @"";
+}
+
+- (void)syncVisibilityAndNativeHeader {
+    [self installNativeStatsHeader];
+    BOOL wantAZ = GMIsPlaylistAZEnabled() && (self.totalItemCount > 0) && !(self.nativeTableView && self.nativeTableView.editing);
+    self.hidden = !wantAZ;
+    if (wantAZ && self.superview) {
+        [self.superview bringSubviewToFront:self];
+    }
+}
+
+- (void)onToggleAZMode {
+    BOOL next = !GMIsPlaylistAZEnabled();
+    GMSetPlaylistAZEnabled(next);
+    if (next) {
+        MPMediaPlaylist *pl = GMMatchingPlaylistForVC(self.ownerVC);
+        if (pl) [self reloadFromPlaylist:pl];
+    } else {
+        [self syncVisibilityAndNativeHeader];
+    }
+}
+
+- (void)onOpenNativeEdit {
+    self.hidden = YES;
+    [self installNativeStatsHeader];
+    UITableView *ntv = self.nativeTableView;
+    if (!ntv) return;
+    // Trigger the native "Sửa" button on row 0 if present
+    UITableViewCell *row0 = [ntv cellForRowAtIndexPath:[NSIndexPath indexPathForRow:0 inSection:0]];
+    if (row0) {
+        GlassButtonStripView *strip = (GlassButtonStripView *)[row0 viewWithTag:kGlassBtnStripTag];
+        if (strip) {
+            for (UIView *sub in strip.subviews) {
+                if ([sub isKindOfClass:[UIButton class]]) {
+                    UIButton *b = (UIButton *)sub;
+                    NSString *t = [b titleForState:UIControlStateNormal];
+                    if (t && ([t rangeOfString:@"Sửa" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                              [t rangeOfString:@"Edit" options:NSCaseInsensitiveSearch].location != NSNotFound)) {
+                        [b sendActionsForControlEvents:UIControlEventTouchUpInside];
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
+- (NSInteger)nativeSongRowOffset {
+    UITableView *ntv = self.nativeTableView;
+    if (!ntv || [ntv numberOfSections] == 0) return 0;
+    NSInteger totalRows = [ntv numberOfRowsInSection:0];
+    if (totalRows > self.totalItemCount) {
+        return totalRows - self.totalItemCount;
+    }
+    return 0;
+}
+
+- (void)playNativeOrigIndex:(NSInteger)origIdx {
+    UITableView *ntv = self.nativeTableView;
+    if (!ntv || ![ntv.delegate respondsToSelector:@selector(tableView:didSelectRowAtIndexPath:)]) return;
+    NSInteger offset = [self nativeSongRowOffset];
+    NSInteger targetRow = offset + origIdx;
+    if ([ntv numberOfSections] > 0 && targetRow >= 0 && targetRow < [ntv numberOfRowsInSection:0]) {
+        [ntv.delegate tableView:ntv didSelectRowAtIndexPath:[NSIndexPath indexPathForRow:targetRow inSection:0]];
+    }
+}
+
+- (void)onAZPlayTapped {
+    MPAVController *player = GMGetPlayer(nil);
+    if (player && [player respondsToSelector:@selector(setShuffleType:)]) {
+        [player setShuffleType:0];
+    }
+    if (self.sectionEntries.count > 0) {
+        NSArray *firstSec = [self.sectionEntries objectAtIndex:0];
+        if (firstSec.count > 0) {
+            GlassAZEntry *first = [firstSec objectAtIndex:0];
+            [self playNativeOrigIndex:first.origIndex];
+        }
+    }
+}
+
+- (void)onAZShuffleTapped {
+    UITableView *ntv = self.nativeTableView;
+    if (!ntv || ![ntv.delegate respondsToSelector:@selector(tableView:didSelectRowAtIndexPath:)]) return;
+    NSInteger offset = [self nativeSongRowOffset];
+    if (offset >= 1 && [ntv numberOfSections] > 0) {
+        // Native shuffle row sits immediately before song 0 (row = offset - 1)
+        [ntv.delegate tableView:ntv didSelectRowAtIndexPath:[NSIndexPath indexPathForRow:(offset - 1) inSection:0]];
+    } else {
+        MPAVController *player = GMGetPlayer(nil);
+        if (player && [player respondsToSelector:@selector(setShuffleType:)]) [player setShuffleType:1];
+        [self playNativeOrigIndex:0];
+    }
+}
+
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
+    return (NSInteger)self.sectionTitles.count;
+}
+
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    if (section < 0 || (NSUInteger)section >= self.sectionEntries.count) return 0;
+    NSArray *arr = [self.sectionEntries objectAtIndex:(NSUInteger)section];
+    return (NSInteger)arr.count;
+}
+
+- (CGFloat)tableView:(UITableView *)tableView heightForHeaderInSection:(NSInteger)section {
+    return 24.0f;
+}
+
+- (UIView *)tableView:(UITableView *)tableView viewForHeaderInSection:(NSInteger)section {
+    CGFloat w = MAX(320.0f, tableView.bounds.size.width);
+    UIView *hdr = [[UIView alloc] initWithFrame:CGRectMake(0.0f, 0.0f, w, 24.0f)];
+    hdr.backgroundColor = [UIColor colorWithRed:0.09f green:0.09f blue:0.10f alpha:0.98f];
+
+    UILabel *lbl = [[UILabel alloc] initWithFrame:CGRectMake(14.0f, 2.0f, w - 28.0f, 20.0f)];
+    lbl.backgroundColor = [UIColor clearColor];
+    lbl.textColor = GMSecondaryGrayColor();
+    lbl.font = [UIFont fontWithName:@"HelveticaNeue-Bold" size:14.0f];
+    if (!lbl.font) lbl.font = [UIFont boldSystemFontOfSize:14.0f];
+    if (section >= 0 && (NSUInteger)section < self.sectionTitles.count) {
+        lbl.text = [self.sectionTitles objectAtIndex:(NSUInteger)section];
+    }
+    [hdr addSubview:lbl];
+
+    UIView *line = [[UIView alloc] initWithFrame:CGRectMake(0.0f, 23.5f, w, 0.5f)];
+    line.backgroundColor = [UIColor colorWithWhite:0.16f alpha:1.0f];
+    [hdr addSubview:line];
+    return hdr;
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    static NSString *kCellID = @"GlassAZSongCell";
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:kCellID];
+    if (!cell) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:kCellID];
+        cell.backgroundColor = [UIColor blackColor];
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        GlassSongRowView *row = [[GlassSongRowView alloc] initWithFrame:CGRectMake(0.0f, 0.0f, tableView.bounds.size.width, 54.0f)];
+        [cell.contentView addSubview:row];
+    }
+    GlassSongRowView *row = (GlassSongRowView *)[cell.contentView viewWithTag:kGlassSongRowTag];
+    if (row && indexPath.section >= 0 && (NSUInteger)indexPath.section < self.sectionEntries.count) {
+        NSArray *arr = [self.sectionEntries objectAtIndex:(NSUInteger)indexPath.section];
+        if (indexPath.row >= 0 && (NSUInteger)indexPath.row < arr.count) {
+            GlassAZEntry *entry = [arr objectAtIndex:(NSUInteger)indexPath.row];
+            [row configureWithMediaItem:entry.item isAlbum:NO fallbackTitle:entry.title fallbackSubtitle:entry.artist];
+        }
+    }
+    return cell;
+}
+
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:NO];
+    if (indexPath.section < 0 || (NSUInteger)indexPath.section >= self.sectionEntries.count) return;
+    NSArray *arr = [self.sectionEntries objectAtIndex:(NSUInteger)indexPath.section];
+    if (indexPath.row < 0 || (NSUInteger)indexPath.row >= arr.count) return;
+    GlassAZEntry *entry = [arr objectAtIndex:(NSUInteger)indexPath.row];
+    [self playNativeOrigIndex:entry.origIndex];
+}
+
+@end
+
+static void GMSetupPlaylistOverlayForVC(UIViewController *vc) {
+    if (!vc || !vc.isViewLoaded || !vc.view) return;
+    MPMediaPlaylist *pl = GMMatchingPlaylistForVC(vc);
+    if (!pl) return;
+    UITableView *ntv = GMFindFirstTableViewInView(vc.view);
+    if (!ntv) return;
+
+    GlassPlaylistAZOverlayView *ov = (GlassPlaylistAZOverlayView *)[vc.view viewWithTag:kGlassAZOverlayTag];
+    if (!ov) {
+        NSString *plName = [pl valueForProperty:MPMediaPlaylistPropertyName];
+        ov = [[GlassPlaylistAZOverlayView alloc] initWithFrame:vc.view.bounds
+                                                       ownerVC:vc
+                                                   nativeTable:ntv
+                                                  playlistName:(plName ? plName : @"")];
+        [vc.view addSubview:ov];
+    } else {
+        ov.nativeTableView = ntv;
+        if (!CGRectEqualToRect(ov.frame, vc.view.bounds)) ov.frame = vc.view.bounds;
+    }
+    [ov reloadFromPlaylist:pl];
+}
+
 %hook UIViewController
 
 - (void)viewWillAppear:(BOOL)animated {
@@ -6115,6 +7525,11 @@ static void GMStyleCustomizeSubviews(UIView *root) {
             GMStyleDarkFooterOrEmptyRecursive(sub, 0);
         }
     }
+    __weak UIViewController *weakVC = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIViewController *svc = weakVC;
+        if (svc) GMSetupPlaylistOverlayForVC(svc);
+    });
 }
 
 %end
