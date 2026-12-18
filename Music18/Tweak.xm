@@ -2,6 +2,9 @@
 #import <QuartzCore/QuartzCore.h>
 #import <MediaPlayer/MediaPlayer.h>
 #import <Accelerate/Accelerate.h>
+#import <AVFoundation/AVFoundation.h>
+#import <CoreMedia/CoreMedia.h>
+#import <AudioToolbox/AudioToolbox.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
 
@@ -186,6 +189,14 @@ static UIImage *GMModernChevronImage(void) {
 @end
 
 static BOOL gNowPlayingVisible = NO;
+static void GMSetNowPlayingVisible(BOOL visible) {
+    BOOL changed = (gNowPlayingVisible != visible);
+    gNowPlayingVisible = visible;
+    if (changed || visible) {
+        CFStringRef name = visible ? CFSTR("com.music18.nowplaying.show") : CFSTR("com.music18.nowplaying.hide");
+        CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(), name, NULL, NULL, true);
+    }
+}
 static BOOL gPendingSheetPresent = NO;
 static BOOL gOpeningNowPlayingFromMini = NO;
 static CFAbsoluteTime gLastBackdropCaptureTime = 0.0;
@@ -1793,6 +1804,10 @@ static void GMNavigateToLibraryCollection(UITabBarController *tbc, BOOL isAlbum,
 @property (nonatomic, strong) UISlider *scrubSlider;
 @property (nonatomic, strong) UILabel *elapsedLabel;
 @property (nonatomic, strong) UILabel *remainingLabel;
+@property (nonatomic, strong) UIView *qualityBadgeView;
+@property (nonatomic, strong) UIImageView *qualityBadgeIconView;
+@property (nonatomic, strong) UILabel *qualityBadgeLabel;
+@property (nonatomic, assign) NSUInteger qualityGeneration;
 @property (nonatomic, strong) UIButton *prevButton;
 @property (nonatomic, strong) UIButton *playPauseButton;
 @property (nonatomic, strong) UIButton *nextButton;
@@ -2114,20 +2129,41 @@ static void GMNavigateToLibraryCollection(UITabBarController *tbc, BOOL isAlbum,
         [self.scrubSlider addTarget:self action:@selector(onScrubUp) forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel];
         [self.sheetView addSubview:self.scrubSlider];
 
-        self.elapsedLabel = [[UILabel alloc] initWithFrame:CGRectMake(24.0f, 321.0f, 80.0f, 15.0f)];
+        self.elapsedLabel = [[UILabel alloc] initWithFrame:CGRectMake(24.0f, 321.0f, 56.0f, 15.0f)];
         self.elapsedLabel.backgroundColor = [UIColor clearColor];
         self.elapsedLabel.textColor = [UIColor colorWithWhite:1.0f alpha:0.55f];
         self.elapsedLabel.font = [UIFont fontWithName:@"HelveticaNeue-Medium" size:11.0f];
         self.elapsedLabel.text = @"0:00";
         [self.sheetView addSubview:self.elapsedLabel];
 
-        self.remainingLabel = [[UILabel alloc] initWithFrame:CGRectMake(frame.size.width - 104.0f, 321.0f, 80.0f, 15.0f)];
+        self.remainingLabel = [[UILabel alloc] initWithFrame:CGRectMake(frame.size.width - 80.0f, 321.0f, 56.0f, 15.0f)];
         self.remainingLabel.backgroundColor = [UIColor clearColor];
         self.remainingLabel.textColor = [UIColor colorWithWhite:1.0f alpha:0.55f];
         self.remainingLabel.font = [UIFont fontWithName:@"HelveticaNeue-Medium" size:11.0f];
         self.remainingLabel.textAlignment = NSTextAlignmentRight;
         self.remainingLabel.text = @"-0:00";
         [self.sheetView addSubview:self.remainingLabel];
+
+        // Apple Music iOS 18 Audio Quality Badge (display-only, centered between elapsed & remaining time)
+        self.qualityBadgeView = [[UIView alloc] initWithFrame:CGRectMake(floorf((float)((frame.size.width - 88.0f) * 0.5f)), 320.0f, 88.0f, 17.0f)];
+        self.qualityBadgeView.backgroundColor = [UIColor colorWithWhite:1.0f alpha:0.13f];
+        self.qualityBadgeView.layer.cornerRadius = 4.0f;
+        self.qualityBadgeView.clipsToBounds = YES;
+        self.qualityBadgeView.userInteractionEnabled = NO;
+        self.qualityBadgeView.hidden = YES;
+        [self.sheetView addSubview:self.qualityBadgeView];
+
+        self.qualityBadgeIconView = [[UIImageView alloc] initWithFrame:CGRectMake(6.0f, 3.0f, 11.0f, 11.0f)];
+        self.qualityBadgeIconView.contentMode = UIViewContentModeScaleAspectFit;
+        [self.qualityBadgeView addSubview:self.qualityBadgeIconView];
+
+        self.qualityBadgeLabel = [[UILabel alloc] initWithFrame:CGRectMake(20.0f, 0.0f, 62.0f, 17.0f)];
+        self.qualityBadgeLabel.backgroundColor = [UIColor clearColor];
+        self.qualityBadgeLabel.textColor = [UIColor colorWithWhite:1.0f alpha:0.86f];
+        self.qualityBadgeLabel.font = [UIFont fontWithName:@"HelveticaNeue-Bold" size:9.5f];
+        if (!self.qualityBadgeLabel.font) self.qualityBadgeLabel.font = [UIFont boldSystemFontOfSize:9.5f];
+        self.qualityBadgeLabel.textAlignment = NSTextAlignmentLeft;
+        [self.qualityBadgeView addSubview:self.qualityBadgeLabel];
 
         // 6. Crisp Pure-White Transport Controls (Prev / Play-Pause / Next)
         CGFloat ctrlY = 346.0f;
@@ -2178,8 +2214,12 @@ static void GMNavigateToLibraryCollection(UITabBarController *tbc, BOOL isAlbum,
                    name:@"MPAVControllerShuffleTypeChangedNotification" object:nil];
         [nc addObserver:self selector:@selector(onAppDidEnterBackground)
                    name:UIApplicationDidEnterBackgroundNotification object:nil];
+        [nc addObserver:self selector:@selector(onAppDidEnterBackground)
+                   name:UIApplicationWillResignActiveNotification object:nil];
         [nc addObserver:self selector:@selector(onAppWillEnterForeground)
                    name:UIApplicationWillEnterForegroundNotification object:nil];
+        [nc addObserver:self selector:@selector(onAppWillEnterForeground)
+                   name:UIApplicationDidBecomeActiveNotification object:nil];
         [nc addObserver:self selector:@selector(updateSleepTimerUI)
                    name:kGMSleepTimerChangedNotification object:nil];
         [self updateSleepTimerUI];
@@ -2414,6 +2454,7 @@ static void GMNavigateToLibraryCollection(UITabBarController *tbc, BOOL isAlbum,
 }
 
 - (void)onAppDidEnterBackground {
+    GMSetNowPlayingVisible(NO);
     if (self.progressTimer) {
         [self.progressTimer invalidate];
         self.progressTimer = nil;
@@ -2423,6 +2464,7 @@ static void GMNavigateToLibraryCollection(UITabBarController *tbc, BOOL isAlbum,
 
 - (void)onAppWillEnterForeground {
     if (self.isActiveOnScreen) {
+        GMSetNowPlayingVisible(YES);
         [self refreshAllAnimated:NO];
         [self startTimerIfPlaying];
     }
@@ -2454,6 +2496,7 @@ static void GMNavigateToLibraryCollection(UITabBarController *tbc, BOOL isAlbum,
     void *itemPtr = (__bridge void *)avItem;
     if (itemPtr != self.lastAVItemPtr || self.bgImageView.image == nil) {
         self.lastAVItemPtr = itemPtr;
+        [self updateAudioQualityForAVItem:avItem mediaItem:mi];
         self.lyricsLoadedForCurrentItem = NO;
         if (self.isLyricsMode) {
             [self loadLyricsForCurrentItem];
@@ -2563,6 +2606,321 @@ static void GMNavigateToLibraryCollection(UITabBarController *tbc, BOOL isAlbum,
     if (self.isLyricsMode && self.isSyncedLRC) {
         [self syncLyricsToTime:current animated:YES];
     }
+}
+
+#pragma mark - Apple Music iOS 18 Audio Quality Badge & Spec Sheet
+
+static NSMutableDictionary *gGMAudioQualityCache = nil;
+
+static UIImage *GMLosslessWaveIcon(CGFloat side, UIColor *tint) {
+    UIGraphicsBeginImageContextWithOptions(CGSizeMake(side, side), NO, 0.0f);
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    if (ctx) {
+        CGFloat s = side / 14.0f;
+        CGContextScaleCTM(ctx, s, s);
+        [(tint ? tint : [UIColor whiteColor]) setFill];
+        // Iconic symmetric 5-bar lossless audio waveform
+        CGFloat xs[5] = { 1.2f, 3.8f, 6.4f, 9.0f, 11.6f };
+        CGFloat hs[5] = { 4.4f, 8.6f, 11.8f, 8.6f, 4.4f };
+        CGFloat bw = 1.45f;
+        for (int i = 0; i < 5; i++) {
+            CGFloat y = (14.0f - hs[i]) * 0.5f;
+            UIBezierPath *p = [UIBezierPath bezierPathWithRoundedRect:CGRectMake(xs[i], y, bw, hs[i]) cornerRadius:bw * 0.5f];
+            [p fill];
+        }
+    }
+    UIImage *img = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    return img;
+}
+
+static NSString *GMFormatSampleRate(double sr) {
+    if (sr <= 0.0) return @"";
+    double khz = sr / 1000.0;
+    if (fabs(khz - floor(khz + 0.5)) < 0.05) {
+        return [NSString stringWithFormat:@"%ld kHz", (long)floor(khz + 0.5)];
+    }
+    return [NSString stringWithFormat:@"%.1f kHz", khz];
+}
+
+static NSString *GMFormatFileSizeBytes(unsigned long long bytes) {
+    if (bytes == 0) return @"";
+    double mb = (double)bytes / (1024.0 * 1024.0);
+    if (mb >= 1.0) return [NSString stringWithFormat:@"%.1f MB", mb];
+    double kb = (double)bytes / 1024.0;
+    return [NSString stringWithFormat:@"%.0f KB", kb];
+}
+
+static NSDictionary *GMBuildAudioQualityDict(NSString *extUpper,
+                                             UInt32 formatID,
+                                             UInt32 formatFlags,
+                                             double sampleRate,
+                                             NSInteger bitDepth,
+                                             NSInteger bitrateKbps,
+                                             NSInteger channels,
+                                             unsigned long long fileSizeBytes) {
+    NSString *codecShort = @"";
+    NSString *codecFull = @"";
+    BOOL isLossless = NO;
+
+    if (formatID == kAudioFormatAppleLossless) {
+        codecShort = @"ALAC";
+        codecFull = @"Apple Lossless (ALAC)";
+        isLossless = YES;
+        if (bitDepth <= 0) {
+            if (formatFlags == 1) bitDepth = 16;
+            else if (formatFlags == 2) bitDepth = 20;
+            else if (formatFlags == 3) bitDepth = 24;
+            else if (formatFlags == 4) bitDepth = 32;
+            else bitDepth = 16;
+        }
+    } else if (formatID == kAudioFormatLinearPCM) {
+        BOOL isAiff = (extUpper && ([extUpper isEqualToString:@"AIF"] || [extUpper isEqualToString:@"AIFF"]));
+        codecShort = isAiff ? @"AIFF" : @"WAV";
+        codecFull = isAiff ? @"Linear PCM (AIFF)" : @"Linear PCM (WAV)";
+        isLossless = YES;
+        if (bitDepth <= 0) bitDepth = 16;
+    } else if (formatID == 0x666C6163) { // 'flac'
+        codecShort = @"FLAC";
+        codecFull = @"FLAC (Lossless)";
+        isLossless = YES;
+        if (bitDepth <= 0) bitDepth = 16;
+    } else if (formatID == kAudioFormatMPEG4AAC || formatID == kAudioFormatMPEG4AAC_HE ||
+               formatID == kAudioFormatMPEG4AAC_HE_V2 || formatID == kAudioFormatMPEG4AAC_LD) {
+        codecShort = @"AAC";
+        codecFull = @"AAC (MPEG-4 Audio)";
+    } else if (formatID == kAudioFormatMPEGLayer3) {
+        codecShort = @"MP3";
+        codecFull = @"MP3 (MPEG Layer III)";
+    } else if (extUpper.length > 0) {
+        if ([extUpper isEqualToString:@"WAV"] || [extUpper isEqualToString:@"AIFF"] ||
+            [extUpper isEqualToString:@"AIF"] || [extUpper isEqualToString:@"FLAC"]) {
+            codecShort = extUpper;
+            codecFull = [NSString stringWithFormat:@"%@ (Lossless)", extUpper];
+            isLossless = YES;
+            if (bitDepth <= 0) bitDepth = 16;
+        } else if ([extUpper isEqualToString:@"M4A"] || [extUpper isEqualToString:@"AAC"]) {
+            if (bitrateKbps >= 650) {
+                codecShort = @"ALAC";
+                codecFull = @"Apple Lossless (ALAC)";
+                isLossless = YES;
+                if (bitDepth <= 0) bitDepth = 16;
+            } else {
+                codecShort = @"AAC";
+                codecFull = @"AAC (M4A)";
+            }
+        } else if ([extUpper isEqualToString:@"MP3"]) {
+            codecShort = @"MP3";
+            codecFull = @"MP3 (MPEG Layer III)";
+        } else {
+            codecShort = extUpper;
+            codecFull = extUpper;
+        }
+    }
+
+    if (codecShort.length == 0 && bitrateKbps <= 0 && sampleRate <= 0.0) {
+        return nil;
+    }
+    if (codecShort.length == 0) {
+        codecShort = @"Audio";
+        codecFull = @"Audio";
+    }
+
+    BOOL isHiRes = (isLossless && (sampleRate > 48000.0 || bitDepth >= 24));
+    NSString *badgeText = @"";
+    NSString *tierTitle = @"";
+
+    if (isHiRes) {
+        badgeText = @"Hi-Res Lossless";
+        tierTitle = @"Hi-Res Lossless";
+    } else if (isLossless) {
+        badgeText = @"Lossless";
+        tierTitle = @"Lossless";
+    } else {
+        if (bitrateKbps > 0) {
+            badgeText = [NSString stringWithFormat:@"%@ · %ld kbps", codecShort, (long)bitrateKbps];
+        } else {
+            badgeText = codecShort;
+        }
+        tierTitle = (bitrateKbps >= 256) ? @"Chất lượng cao" : @"Âm thanh chuẩn";
+    }
+
+    NSString *srStr = GMFormatSampleRate(sampleRate);
+    NSString *specStr = @"";
+    if (bitDepth > 0 && srStr.length > 0) {
+        specStr = [NSString stringWithFormat:@"%ld-bit / %@", (long)bitDepth, srStr];
+    } else if (srStr.length > 0) {
+        specStr = srStr;
+    } else if (bitDepth > 0) {
+        specStr = [NSString stringWithFormat:@"%ld-bit", (long)bitDepth];
+    }
+
+    NSString *brStr = (bitrateKbps > 0) ? [NSString stringWithFormat:@"%ld kbps", (long)bitrateKbps] : @"";
+    NSString *chStr = (channels == 1) ? @"Mono (1 kênh)" : ((channels >= 2) ? [NSString stringWithFormat:@"Stereo (%ld kênh)", (long)channels] : @"");
+    NSString *szStr = GMFormatFileSizeBytes(fileSizeBytes);
+
+    NSMutableDictionary *d = [NSMutableDictionary dictionary];
+    [d setObject:badgeText forKey:@"badge"];
+    [d setObject:tierTitle forKey:@"tier"];
+    [d setObject:codecFull forKey:@"codec"];
+    [d setObject:specStr forKey:@"spec"];
+    [d setObject:brStr forKey:@"bitrate"];
+    [d setObject:chStr forKey:@"channels"];
+    [d setObject:szStr forKey:@"fileSize"];
+    [d setObject:[NSNumber numberWithBool:isLossless] forKey:@"isLossless"];
+    [d setObject:[NSNumber numberWithBool:isHiRes] forKey:@"isHiRes"];
+    return d;
+}
+
+- (void)layoutQualityBadgeForWidth:(CGFloat)w y:(CGFloat)y {
+    if (!self.qualityBadgeView || self.qualityBadgeView.hidden) return;
+    NSString *txt = self.qualityBadgeLabel.text ? self.qualityBadgeLabel.text : @"";
+    CGSize tSize = [txt sizeWithFont:self.qualityBadgeLabel.font];
+    CGFloat maxW = MAX(72.0f, w - 168.0f); // Safely clears 0:00 (left) and -3:45 (right)
+    CGFloat badgeW = MIN(maxW, MAX(60.0f, ceilf((float)tSize.width) + 27.0f));
+    self.qualityBadgeView.frame = CGRectMake(floorf((float)((w - badgeW) * 0.5f)), y, badgeW, 17.0f);
+    self.qualityBadgeIconView.frame = CGRectMake(6.0f, 3.0f, 11.0f, 11.0f);
+    self.qualityBadgeLabel.frame = CGRectMake(20.0f, 0.0f, badgeW - 25.0f, 17.0f);
+}
+
+- (void)applyAudioQualityInfo:(NSDictionary *)info {
+    if (!info) {
+        self.qualityBadgeView.hidden = YES;
+        return;
+    }
+    NSString *badge = [info objectForKey:@"badge"];
+    if (![badge isKindOfClass:[NSString class]] || badge.length == 0) {
+        self.qualityBadgeView.hidden = YES;
+        return;
+    }
+    BOOL isHiRes = [[info objectForKey:@"isHiRes"] boolValue];
+    BOOL isLossless = [[info objectForKey:@"isLossless"] boolValue];
+    UIColor *accent = isHiRes
+        ? [UIColor colorWithRed:1.0f green:0.84f blue:0.25f alpha:0.95f]
+        : [UIColor colorWithWhite:1.0f alpha:(isLossless ? 0.94f : 0.80f)];
+
+    self.qualityBadgeIconView.image = GMLosslessWaveIcon(11.0f, accent);
+    self.qualityBadgeLabel.text = badge;
+    self.qualityBadgeLabel.textColor = accent;
+    self.qualityBadgeView.backgroundColor = isHiRes
+        ? [UIColor colorWithRed:1.0f green:0.82f blue:0.18f alpha:0.18f]
+        : [UIColor colorWithWhite:1.0f alpha:(isLossless ? 0.16f : 0.12f)];
+    self.qualityBadgeView.hidden = NO;
+
+    CGFloat w = self.sheetView.bounds.size.width;
+    if (w < 100.0f) w = 320.0f;
+    [self layoutQualityBadgeForWidth:w y:(self.isLyricsMode ? 350.0f : 320.0f)];
+}
+
+- (void)updateAudioQualityForAVItem:(MPAVItem *)avItem mediaItem:(MPMediaItem *)mi {
+    self.qualityGeneration += 1;
+    NSUInteger gen = self.qualityGeneration;
+
+    if (!mi && !avItem) {
+        [self applyAudioQualityInfo:nil];
+        return;
+    }
+
+    NSURL *assetURL = mi ? [mi valueForProperty:MPMediaItemPropertyAssetURL] : nil;
+    NSString *extUpper = assetURL ? [[assetURL pathExtension] uppercaseString] : @"";
+    NSNumber *pidObj = mi ? [mi valueForProperty:MPMediaItemPropertyPersistentID] : nil;
+    NSString *cacheKey = assetURL.absoluteString.length > 0 ? assetURL.absoluteString : (pidObj ? [pidObj stringValue] : nil);
+
+    if (!gGMAudioQualityCache) gGMAudioQualityCache = [NSMutableDictionary dictionary];
+    if (cacheKey.length > 0) {
+        NSDictionary *cached = [gGMAudioQualityCache objectForKey:cacheKey];
+        if (cached) {
+            [self applyAudioQualityInfo:cached];
+            return;
+        }
+    }
+
+    // Fast 0ms initial estimate from MPMediaItem KVC properties
+    NSInteger initKbps = 0;
+    double initSR = 0.0;
+    unsigned long long fileSize = 0;
+    double duration = [self currentDurationForItem:avItem];
+    if (mi) {
+        @try {
+            id brObj = [mi valueForProperty:@"bitRate"];
+            if ([brObj respondsToSelector:@selector(integerValue)]) initKbps = [brObj integerValue];
+            if (initKbps > 10000) initKbps = initKbps / 1000;
+        } @catch (NSException *e) {}
+        @try {
+            id srObj = [mi valueForProperty:@"sampleRate"];
+            if ([srObj respondsToSelector:@selector(doubleValue)]) initSR = [srObj doubleValue];
+        } @catch (NSException *e) {}
+        @try {
+            id szObj = [mi valueForProperty:@"fileSize"];
+            if ([szObj respondsToSelector:@selector(unsignedLongLongValue)]) fileSize = [szObj unsignedLongLongValue];
+        } @catch (NSException *e) {}
+        if (initKbps <= 0 && fileSize > 0 && duration > 1.0) {
+            initKbps = (NSInteger)floor(((double)fileSize * 8.0) / (duration * 1000.0) + 0.5);
+        }
+    }
+
+    NSDictionary *quickInfo = GMBuildAudioQualityDict(extUpper, 0, 0, initSR, 0, initKbps, 2, fileSize);
+    [self applyAudioQualityInfo:quickInfo];
+
+    if (!assetURL) {
+        if (cacheKey.length > 0 && quickInfo) [gGMAudioQualityCache setObject:quickInfo forKey:cacheKey];
+        return;
+    }
+
+    // Background exact AVURLAsset + CMAudioFormatDescription inspection (zero UI stutter!)
+    __weak GlassMusic6View *weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        UInt32 fmtID = 0;
+        UInt32 fmtFlags = 0;
+        double sr = initSR;
+        NSInteger bits = 0;
+        NSInteger kbps = initKbps;
+        NSInteger ch = 2;
+        unsigned long long sz = fileSize;
+
+        @autoreleasepool {
+            if (sz == 0 && [assetURL isFileURL]) {
+                NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:assetURL.path error:nil];
+                if (attrs) sz = [attrs fileSize];
+            }
+            AVURLAsset *asset = [AVURLAsset URLAssetWithURL:assetURL options:nil];
+            NSArray *tracks = [asset tracksWithMediaType:AVMediaTypeAudio];
+            if (tracks.count > 0) {
+                AVAssetTrack *track = [tracks objectAtIndex:0];
+                float dataRate = track.estimatedDataRate;
+                if (dataRate > 1000.0f) {
+                    kbps = (NSInteger)floor((double)dataRate / 1000.0 + 0.5);
+                }
+                NSArray *descs = track.formatDescriptions;
+                if (descs.count > 0) {
+                    CMAudioFormatDescriptionRef fdesc = (__bridge CMAudioFormatDescriptionRef)[descs objectAtIndex:0];
+                    const AudioStreamBasicDescription *asbd = CMAudioFormatDescriptionGetStreamBasicDescription(fdesc);
+                    if (asbd) {
+                        fmtID = asbd->mFormatID;
+                        fmtFlags = asbd->mFormatFlags;
+                        if (asbd->mSampleRate > 0.0) sr = asbd->mSampleRate;
+                        if (asbd->mBitsPerChannel > 0) bits = (NSInteger)asbd->mBitsPerChannel;
+                        if (asbd->mChannelsPerFrame > 0) ch = (NSInteger)asbd->mChannelsPerFrame;
+                    }
+                }
+            }
+            if (kbps <= 0 && sz > 0 && duration > 1.0) {
+                kbps = (NSInteger)floor(((double)sz * 8.0) / (duration * 1000.0) + 0.5);
+            }
+        }
+
+        NSDictionary *exactInfo = GMBuildAudioQualityDict(extUpper, fmtID, fmtFlags, sr, bits, kbps, ch, sz);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (cacheKey.length > 0 && exactInfo) {
+                [gGMAudioQualityCache setObject:exactInfo forKey:cacheKey];
+            }
+            GlassMusic6View *ss = weakSelf;
+            if (!ss || ss.qualityGeneration != gen) return;
+            if (exactInfo) {
+                [ss applyAudioQualityInfo:exactInfo];
+            }
+        });
+    });
 }
 
 #pragma mark - Offline & Time-Synced Lyrics Mode
@@ -2752,8 +3110,9 @@ static void GMNavigateToLibraryCollection(UITabBarController *tbc, BOOL isAlbum,
             self.lyricsContainer.alpha = 1.0f;
 
             self.scrubSlider.frame = CGRectMake(24.0f, 330.0f, w - 48.0f, 24.0f);
-            self.elapsedLabel.frame = CGRectMake(24.0f, 351.0f, 80.0f, 15.0f);
-            self.remainingLabel.frame = CGRectMake(w - 104.0f, 351.0f, 80.0f, 15.0f);
+            self.elapsedLabel.frame = CGRectMake(24.0f, 351.0f, 56.0f, 15.0f);
+            self.remainingLabel.frame = CGRectMake(w - 80.0f, 351.0f, 56.0f, 15.0f);
+            [self layoutQualityBadgeForWidth:w y:350.0f];
 
             CGFloat ctrlY = 368.0f;
             self.prevButton.frame = CGRectMake(cx - 108.0f, ctrlY + 6.0f, 44.0f, 36.0f);
@@ -2784,8 +3143,9 @@ static void GMNavigateToLibraryCollection(UITabBarController *tbc, BOOL isAlbum,
             self.lyricsContainer.alpha = 0.0f;
 
             self.scrubSlider.frame = CGRectMake(24.0f, 299.0f, w - 48.0f, 24.0f);
-            self.elapsedLabel.frame = CGRectMake(24.0f, 321.0f, 80.0f, 15.0f);
-            self.remainingLabel.frame = CGRectMake(w - 104.0f, 321.0f, 80.0f, 15.0f);
+            self.elapsedLabel.frame = CGRectMake(24.0f, 321.0f, 56.0f, 15.0f);
+            self.remainingLabel.frame = CGRectMake(w - 80.0f, 321.0f, 56.0f, 15.0f);
+            [self layoutQualityBadgeForWidth:w y:320.0f];
 
             CGFloat ctrlY = 346.0f;
             self.prevButton.frame = CGRectMake(cx - 108.0f, ctrlY + 6.0f, 44.0f, 36.0f);
@@ -2915,7 +3275,7 @@ static void GMNavigateToLibraryCollection(UITabBarController *tbc, BOOL isAlbum,
         nav = vc.parentViewController.navigationController;
     }
 
-    gNowPlayingVisible = NO;
+    GMSetNowPlayingVisible(NO);
     if (nav && nav.viewControllers.count > 1) {
         [nav popViewControllerAnimated:NO];
         UIViewController *destVC = nav.topViewController;
@@ -3808,7 +4168,7 @@ static UINavigationController *GMNavForVC(UIViewController *vc) {
 
 - (void)viewWillAppear:(BOOL)animated {
     %orig;
-    gNowPlayingVisible = YES;
+    GMSetNowPlayingVisible(YES);
     gLastNowPlayingVC = self;
     GMGetPlayer(self);
     if (gMiniPlayer) {
@@ -3842,7 +4202,7 @@ static UINavigationController *GMNavForVC(UIViewController *vc) {
 
 - (void)viewDidAppear:(BOOL)animated {
     %orig;
-    gNowPlayingVisible = YES;
+    GMSetNowPlayingVisible(YES);
     UINavigationController *nav = GMNavForVC(self);
     [nav setNavigationBarHidden:YES animated:NO];
     GlassMusic6View *overlay = (GlassMusic6View *)[self.view viewWithTag:kGlassOverlayTag];
@@ -3892,7 +4252,7 @@ static UINavigationController *GMNavForVC(UIViewController *vc) {
 
 - (void)viewWillDisappear:(BOOL)animated {
     %orig;
-    gNowPlayingVisible = NO;
+    GMSetNowPlayingVisible(NO);
     UINavigationController *nav = GMNavForVC(self);
     UIViewController *destVC = nav.topViewController;
     BOOL searchActive = (destVC && destVC != self && destVC.searchDisplayController && destVC.searchDisplayController.active);
@@ -3905,7 +4265,7 @@ static UINavigationController *GMNavForVC(UIViewController *vc) {
 
 - (void)viewDidDisappear:(BOOL)animated {
     %orig;
-    gNowPlayingVisible = NO;
+    GMSetNowPlayingVisible(NO);
     // Immediately release ~2.3MB library snapshot once Now Playing is off-screen
     gLibraryBackdropImage = nil;
     GlassMusic6View *overlay = (GlassMusic6View *)[self.view viewWithTag:kGlassOverlayTag];
