@@ -2634,38 +2634,17 @@ static UIImage *GMLosslessWaveIcon(CGFloat side, UIColor *tint) {
     return img;
 }
 
-static NSString *GMFormatSampleRate(double sr) {
-    if (sr <= 0.0) return @"";
-    double khz = sr / 1000.0;
-    if (fabs(khz - floor(khz + 0.5)) < 0.05) {
-        return [NSString stringWithFormat:@"%ld kHz", (long)floor(khz + 0.5)];
-    }
-    return [NSString stringWithFormat:@"%.1f kHz", khz];
-}
-
-static NSString *GMFormatFileSizeBytes(unsigned long long bytes) {
-    if (bytes == 0) return @"";
-    double mb = (double)bytes / (1024.0 * 1024.0);
-    if (mb >= 1.0) return [NSString stringWithFormat:@"%.1f MB", mb];
-    double kb = (double)bytes / 1024.0;
-    return [NSString stringWithFormat:@"%.0f KB", kb];
-}
-
 static NSDictionary *GMBuildAudioQualityDict(NSString *extUpper,
                                              UInt32 formatID,
                                              UInt32 formatFlags,
                                              double sampleRate,
                                              NSInteger bitDepth,
-                                             NSInteger bitrateKbps,
-                                             NSInteger channels,
-                                             unsigned long long fileSizeBytes) {
+                                             NSInteger bitrateKbps) {
     NSString *codecShort = @"";
-    NSString *codecFull = @"";
     BOOL isLossless = NO;
 
     if (formatID == kAudioFormatAppleLossless) {
         codecShort = @"ALAC";
-        codecFull = @"Apple Lossless (ALAC)";
         isLossless = YES;
         if (bitDepth <= 0) {
             if (formatFlags == 1) bitDepth = 16;
@@ -2677,44 +2656,35 @@ static NSDictionary *GMBuildAudioQualityDict(NSString *extUpper,
     } else if (formatID == kAudioFormatLinearPCM) {
         BOOL isAiff = (extUpper && ([extUpper isEqualToString:@"AIF"] || [extUpper isEqualToString:@"AIFF"]));
         codecShort = isAiff ? @"AIFF" : @"WAV";
-        codecFull = isAiff ? @"Linear PCM (AIFF)" : @"Linear PCM (WAV)";
         isLossless = YES;
         if (bitDepth <= 0) bitDepth = 16;
     } else if (formatID == 0x666C6163) { // 'flac'
         codecShort = @"FLAC";
-        codecFull = @"FLAC (Lossless)";
         isLossless = YES;
         if (bitDepth <= 0) bitDepth = 16;
     } else if (formatID == kAudioFormatMPEG4AAC || formatID == kAudioFormatMPEG4AAC_HE ||
                formatID == kAudioFormatMPEG4AAC_HE_V2 || formatID == kAudioFormatMPEG4AAC_LD) {
         codecShort = @"AAC";
-        codecFull = @"AAC (MPEG-4 Audio)";
     } else if (formatID == kAudioFormatMPEGLayer3) {
         codecShort = @"MP3";
-        codecFull = @"MP3 (MPEG Layer III)";
     } else if (extUpper.length > 0) {
         if ([extUpper isEqualToString:@"WAV"] || [extUpper isEqualToString:@"AIFF"] ||
             [extUpper isEqualToString:@"AIF"] || [extUpper isEqualToString:@"FLAC"]) {
             codecShort = extUpper;
-            codecFull = [NSString stringWithFormat:@"%@ (Lossless)", extUpper];
             isLossless = YES;
             if (bitDepth <= 0) bitDepth = 16;
         } else if ([extUpper isEqualToString:@"M4A"] || [extUpper isEqualToString:@"AAC"]) {
             if (bitrateKbps >= 650) {
                 codecShort = @"ALAC";
-                codecFull = @"Apple Lossless (ALAC)";
                 isLossless = YES;
                 if (bitDepth <= 0) bitDepth = 16;
             } else {
                 codecShort = @"AAC";
-                codecFull = @"AAC (M4A)";
             }
         } else if ([extUpper isEqualToString:@"MP3"]) {
             codecShort = @"MP3";
-            codecFull = @"MP3 (MPEG Layer III)";
         } else {
             codecShort = extUpper;
-            codecFull = extUpper;
         }
     }
 
@@ -2723,50 +2693,23 @@ static NSDictionary *GMBuildAudioQualityDict(NSString *extUpper,
     }
     if (codecShort.length == 0) {
         codecShort = @"Audio";
-        codecFull = @"Audio";
     }
 
     BOOL isHiRes = (isLossless && (sampleRate > 48000.0 || bitDepth >= 24));
     NSString *badgeText = @"";
-    NSString *tierTitle = @"";
 
     if (isHiRes) {
         badgeText = @"Hi-Res Lossless";
-        tierTitle = @"Hi-Res Lossless";
     } else if (isLossless) {
         badgeText = @"Lossless";
-        tierTitle = @"Lossless";
+    } else if (bitrateKbps > 0) {
+        badgeText = [NSString stringWithFormat:@"%@ · %ld kbps", codecShort, (long)bitrateKbps];
     } else {
-        if (bitrateKbps > 0) {
-            badgeText = [NSString stringWithFormat:@"%@ · %ld kbps", codecShort, (long)bitrateKbps];
-        } else {
-            badgeText = codecShort;
-        }
-        tierTitle = (bitrateKbps >= 256) ? @"Chất lượng cao" : @"Âm thanh chuẩn";
+        badgeText = codecShort;
     }
-
-    NSString *srStr = GMFormatSampleRate(sampleRate);
-    NSString *specStr = @"";
-    if (bitDepth > 0 && srStr.length > 0) {
-        specStr = [NSString stringWithFormat:@"%ld-bit / %@", (long)bitDepth, srStr];
-    } else if (srStr.length > 0) {
-        specStr = srStr;
-    } else if (bitDepth > 0) {
-        specStr = [NSString stringWithFormat:@"%ld-bit", (long)bitDepth];
-    }
-
-    NSString *brStr = (bitrateKbps > 0) ? [NSString stringWithFormat:@"%ld kbps", (long)bitrateKbps] : @"";
-    NSString *chStr = (channels == 1) ? @"Mono (1 kênh)" : ((channels >= 2) ? [NSString stringWithFormat:@"Stereo (%ld kênh)", (long)channels] : @"");
-    NSString *szStr = GMFormatFileSizeBytes(fileSizeBytes);
 
     NSMutableDictionary *d = [NSMutableDictionary dictionary];
     [d setObject:badgeText forKey:@"badge"];
-    [d setObject:tierTitle forKey:@"tier"];
-    [d setObject:codecFull forKey:@"codec"];
-    [d setObject:specStr forKey:@"spec"];
-    [d setObject:brStr forKey:@"bitrate"];
-    [d setObject:chStr forKey:@"channels"];
-    [d setObject:szStr forKey:@"fileSize"];
     [d setObject:[NSNumber numberWithBool:isLossless] forKey:@"isLossless"];
     [d setObject:[NSNumber numberWithBool:isHiRes] forKey:@"isHiRes"];
     return d;
@@ -2838,7 +2781,7 @@ static NSDictionary *GMBuildAudioQualityDict(NSString *extUpper,
     // Fast 0ms initial estimate from MPMediaItem KVC properties
     NSInteger initKbps = 0;
     double initSR = 0.0;
-    unsigned long long fileSize = 0;
+    uint32_t fileSize = 0;
     double duration = [self currentDurationForItem:avItem];
     if (mi) {
         @try {
@@ -2852,14 +2795,14 @@ static NSDictionary *GMBuildAudioQualityDict(NSString *extUpper,
         } @catch (NSException *e) {}
         @try {
             id szObj = [mi valueForProperty:@"fileSize"];
-            if ([szObj respondsToSelector:@selector(unsignedLongLongValue)]) fileSize = [szObj unsignedLongLongValue];
+            if ([szObj respondsToSelector:@selector(unsignedIntValue)]) fileSize = [szObj unsignedIntValue];
         } @catch (NSException *e) {}
         if (initKbps <= 0 && fileSize > 0 && duration > 1.0) {
             initKbps = (NSInteger)floor(((double)fileSize * 8.0) / (duration * 1000.0) + 0.5);
         }
     }
 
-    NSDictionary *quickInfo = GMBuildAudioQualityDict(extUpper, 0, 0, initSR, 0, initKbps, 2, fileSize);
+    NSDictionary *quickInfo = GMBuildAudioQualityDict(extUpper, 0, 0, initSR, 0, initKbps);
     [self applyAudioQualityInfo:quickInfo];
 
     if (!assetURL) {
@@ -2875,13 +2818,15 @@ static NSDictionary *GMBuildAudioQualityDict(NSString *extUpper,
         double sr = initSR;
         NSInteger bits = 0;
         NSInteger kbps = initKbps;
-        NSInteger ch = 2;
-        unsigned long long sz = fileSize;
+        uint32_t sz = fileSize;
 
         @autoreleasepool {
             if (sz == 0 && [assetURL isFileURL]) {
                 NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:assetURL.path error:nil];
-                if (attrs) sz = [attrs fileSize];
+                if (attrs) {
+                    NSNumber *fsNum = [attrs objectForKey:NSFileSize];
+                    if ([fsNum respondsToSelector:@selector(unsignedIntValue)]) sz = [fsNum unsignedIntValue];
+                }
             }
             AVURLAsset *asset = [AVURLAsset URLAssetWithURL:assetURL options:nil];
             NSArray *tracks = [asset tracksWithMediaType:AVMediaTypeAudio];
@@ -2900,7 +2845,6 @@ static NSDictionary *GMBuildAudioQualityDict(NSString *extUpper,
                         fmtFlags = asbd->mFormatFlags;
                         if (asbd->mSampleRate > 0.0) sr = asbd->mSampleRate;
                         if (asbd->mBitsPerChannel > 0) bits = (NSInteger)asbd->mBitsPerChannel;
-                        if (asbd->mChannelsPerFrame > 0) ch = (NSInteger)asbd->mChannelsPerFrame;
                     }
                 }
             }
@@ -2909,7 +2853,7 @@ static NSDictionary *GMBuildAudioQualityDict(NSString *extUpper,
             }
         }
 
-        NSDictionary *exactInfo = GMBuildAudioQualityDict(extUpper, fmtID, fmtFlags, sr, bits, kbps, ch, sz);
+        NSDictionary *exactInfo = GMBuildAudioQualityDict(extUpper, fmtID, fmtFlags, sr, bits, kbps);
         dispatch_async(dispatch_get_main_queue(), ^{
             if (cacheKey.length > 0 && exactInfo) {
                 [gGMAudioQualityCache setObject:exactInfo forKey:cacheKey];
