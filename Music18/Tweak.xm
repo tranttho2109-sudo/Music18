@@ -7271,6 +7271,10 @@ static void GMStyleStandardTableCell(UITableViewCell *cell) {
     static Class sMediaCellCls = Nil;
     if (!sMediaCellCls) sMediaCellCls = NSClassFromString(@"IUMediaTableCell");
     if (sMediaCellCls && [cell isKindOfClass:sMediaCellCls]) return;
+    if ([cell.contentView viewWithTag:kGlassSongRowTag] != nil || [cell viewWithTag:kGlassSongRowTag] != nil) {
+        GMEnsureCellEdgeMasks(cell, NO);
+        return;
+    }
 
     cell.backgroundColor = [UIColor blackColor];
     cell.contentView.backgroundColor = [UIColor clearColor];
@@ -7358,6 +7362,11 @@ static void GMStyleStandardTableCell(UITableViewCell *cell) {
     static Class sMediaCellCls = Nil;
     if (!sMediaCellCls) sMediaCellCls = NSClassFromString(@"IUMediaTableCell");
     if (sMediaCellCls && [self isKindOfClass:sMediaCellCls]) return;
+    if ([self.contentView viewWithTag:kGlassSongRowTag] != nil) {
+        GMEnsureCellEdgeMasks(self, NO);
+        GMDarkenCellSeparators(self);
+        return;
+    }
     
     GMStyleStandardTableCell(self);
     GMDarkenCellSeparators(self);
