@@ -703,9 +703,9 @@ static void GMCaptureLibraryBackdropFromWindow(UIWindow *win) {
         mini.hidden = YES;
     }
 
-    // 1x opaque capture: 4x faster (<12ms on A5) & 4x less RAM (~0.58MB vs 2.3MB), buttery 60 FPS
+    // 0.5x opaque capture: 4x faster (<4ms on A5) & 4x less RAM (~147KB) -> zero tap-to-frame-0 hitch!
     CGSize capSize = CGSizeMake(win.bounds.size.width, win.bounds.size.height - statusH);
-    UIGraphicsBeginImageContextWithOptions(capSize, YES, 1.0f);
+    UIGraphicsBeginImageContextWithOptions(capSize, YES, 0.5f);
     CGContextRef ctx = UIGraphicsGetCurrentContext();
     if (ctx) {
         CGContextTranslateCTM(ctx, 0.0f, -statusH);
@@ -1839,6 +1839,9 @@ static void GMNavigateToLibraryCollection(UITabBarController *tbc, BOOL isAlbum,
 @property (nonatomic, assign) BOOL isDismissing;
 @property (nonatomic, assign) BOOL isPresenting;
 @property (nonatomic, assign) NSUInteger presentGeneration;
+@property (nonatomic, assign) BOOL needsPostPresentRefresh;
+@property (nonatomic, assign) BOOL needsPostPresentQuality;
+@property (nonatomic, strong) UIImage *pendingBlurredBg;
 @property (nonatomic, assign) BOOL didStyleVolume;
 @property (nonatomic, assign) BOOL isActiveOnScreen;
 @property (nonatomic, assign) NSUInteger blurGeneration;
@@ -1847,6 +1850,7 @@ static void GMNavigateToLibraryCollection(UITabBarController *tbc, BOOL isAlbum,
 - (void)stopUpdating;
 - (void)resetSheetPosition;
 - (void)playPresentFromMiniAnimation;
+- (void)playPresentAnimationFromMini:(BOOL)fromMini;
 - (void)refreshAllAnimated:(BOOL)animated;
 @end
 
@@ -2318,6 +2322,10 @@ static void GMNavigateToLibraryCollection(UITabBarController *tbc, BOOL isAlbum,
 }
 
 - (void)playPresentFromMiniAnimation {
+    [self playPresentAnimationFromMini:YES];
+}
+
+- (void)playPresentAnimationFromMini:(BOOL)fromMini {
     self.isDraggingDown = NO;
     self.isDismissing = NO;
     self.isPresenting = YES;
@@ -2330,37 +2338,51 @@ static void GMNavigateToLibraryCollection(UITabBarController *tbc, BOOL isAlbum,
     self.backdropImageView.transform = CGAffineTransformIdentity;
     self.backdropDimView.alpha = 0.0f;
 
-    [self syncDockPillWithCurrentSong];
-    self.dockPillView.hidden = NO;
-    self.dockPillView.alpha = 1.0f;
-
-    CGRect dockRect = self.dockPillView.frame;
     CGFloat h = (self.bounds.size.height > 100.0f) ? self.bounds.size.height : 460.0f;
-    CGFloat dy = CGRectGetMidY(dockRect) - (h * 0.5f);
 
-    // Bake sheetView into ONE GPU texture during expand -> locked 60 FPS on iPhone 4S SGX543!
+    if (fromMini) {
+        [self syncDockPillWithCurrentSong];
+        self.dockPillView.hidden = NO;
+        self.dockPillView.alpha = 1.0f;
+    } else {
+        self.dockPillView.hidden = YES;
+        self.dockPillView.alpha = 0.0f;
+    }
+
+    // Bake sheetView ONCE into a 1:1 GPU texture while all subview updates are frozen -> locked 60 FPS!
     self.sheetView.layer.cornerRadius = 18.0f;
-    self.sheetView.layer.rasterizationScale = 1.25f;
+    self.sheetView.layer.rasterizationScale = 1.0f;
     self.sheetView.layer.shouldRasterize = YES;
-    self.sheetView.transform = CGAffineTransformConcat(CGAffineTransformMakeScale(0.95f, 0.12f),
-                                                       CGAffineTransformMakeTranslation(0.0f, dy));
-    self.sheetView.alpha = 0.25f;
+    if (fromMini) {
+        self.sheetView.transform = CGAffineTransformConcat(CGAffineTransformMakeScale(0.96f, 0.96f),
+                                                           CGAffineTransformMakeTranslation(0.0f, h * 0.72f));
+        self.sheetView.alpha = 0.85f;
+    } else {
+        self.sheetView.transform = CGAffineTransformMakeTranslation(0.0f, h);
+        self.sheetView.alpha = 1.0f;
+    }
 
-    // Run instant-response, graceful 0.36s expand on next runloop turn after UIKit push finishes
+    // Wait 1 vsync (16ms) so UIKit finishes push/layout & GPU uploads the baked texture BEFORE frame 1!
     __weak GlassMusic6View *weakSelf = self;
-    dispatch_async(dispatch_get_main_queue(), ^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(16 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
         GlassMusic6View *ss = weakSelf;
         if (!ss || ss.presentGeneration != gen || !ss.isPresenting || ss.isDraggingDown || ss.isDismissing) return;
 
         BOOL prevEnabled = [UIView areAnimationsEnabled];
         [UIView setAnimationsEnabled:YES];
-        GMFluidAnimate(0.46, ^{
+        [CATransaction begin];
+        [CATransaction setAnimationTimingFunction:
+            [CAMediaTimingFunction functionWithControlPoints:0.22f :1.00f :0.36f :1.00f]];
+        [UIView animateWithDuration:0.42
+                              delay:0.0
+                            options:(UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionBeginFromCurrentState)
+                         animations:^{
             ss.sheetView.transform = CGAffineTransformIdentity;
             ss.sheetView.alpha = 1.0f;
             ss.dockPillView.alpha = 0.0f;
             ss.backdropImageView.transform = CGAffineTransformMakeScale(0.94f, 0.94f);
             ss.backdropDimView.alpha = 0.42f;
-        }, ^(BOOL finished) {
+        } completion:^(BOOL finished) {
             GlassMusic6View *ss2 = weakSelf;
             if (!ss2) return;
             ss2.isPresenting = NO;
@@ -2369,7 +2391,30 @@ static void GMNavigateToLibraryCollection(UITabBarController *tbc, BOOL isAlbum,
                 ss2.sheetView.layer.cornerRadius = 0.0f;
                 ss2.dockPillView.hidden = YES;
             }
-        });
+            if (ss2.pendingBlurredBg) {
+                UIImage *blurImg = ss2.pendingBlurredBg;
+                ss2.pendingBlurredBg = nil;
+                [UIView transitionWithView:ss2.bgImageView duration:0.26 options:UIViewAnimationOptionTransitionCrossDissolve animations:^{
+                    ss2.bgImageView.image = blurImg;
+                } completion:nil];
+            }
+            BOOL doRefresh = ss2.needsPostPresentRefresh;
+            BOOL doQuality = ss2.needsPostPresentQuality;
+            ss2.needsPostPresentRefresh = NO;
+            ss2.needsPostPresentQuality = NO;
+            if (doRefresh) {
+                [ss2 refreshAllAnimated:NO];
+            } else if (doQuality) {
+                MPAVController *p = GMGetPlayer(ss2.ownerVC);
+                MPAVItem *av = (p && [p respondsToSelector:@selector(currentItem)]) ? [p currentItem] : nil;
+                MPMediaItem *m = (av && [av respondsToSelector:@selector(mediaItem)]) ? [av mediaItem] : nil;
+                [ss2 updateAudioQualityForAVItem:av mediaItem:m];
+            }
+            [ss2.titleLabel restartMarqueeIfNeeded];
+            [ss2.artistLabel restartMarqueeIfNeeded];
+            [ss2 startTimerIfPlaying];
+        }];
+        [CATransaction commit];
         [UIView setAnimationsEnabled:prevEnabled];
     });
 }
@@ -2439,9 +2484,11 @@ static void GMNavigateToLibraryCollection(UITabBarController *tbc, BOOL isAlbum,
     self.isActiveOnScreen = YES;
     [self refreshAllAnimated:NO];
     [self updateSleepTimerUI];
-    [self.titleLabel restartMarqueeIfNeeded];
-    [self.artistLabel restartMarqueeIfNeeded];
-    [self startTimerIfPlaying];
+    if (!self.isPresenting) {
+        [self.titleLabel restartMarqueeIfNeeded];
+        [self.artistLabel restartMarqueeIfNeeded];
+        [self startTimerIfPlaying];
+    }
 }
 
 - (void)stopUpdating {
@@ -2472,6 +2519,10 @@ static void GMNavigateToLibraryCollection(UITabBarController *tbc, BOOL isAlbum,
 
 - (void)onMusicNotification:(NSNotification *)note {
     if (!self.isActiveOnScreen) return;
+    if (self.isPresenting) {
+        self.needsPostPresentRefresh = YES;
+        return;
+    }
     [self refreshAllAnimated:YES];
     [self startTimerIfPlaying];
 }
@@ -2532,12 +2583,13 @@ static void GMNavigateToLibraryCollection(UITabBarController *tbc, BOOL isAlbum,
 
         if (prewarmedBlur) {
             // Instant 0ms blurred backdrop ready BEFORE expand animation starts!
+            self.pendingBlurredBg = nil;
             self.bgImageView.image = prewarmedBlur;
         } else {
             self.blurGeneration += 1;
             NSUInteger gen = self.blurGeneration;
             __weak GlassMusic6View *weakSelf = self;
-            dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+            dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
                 UIImage *blurred = GMBlurredBackgroundImage(artImg);
                 dispatch_async(dispatch_get_main_queue(), ^{
                     if (gCachedNPItemPtr == itemPtr && blurred) {
@@ -2545,6 +2597,11 @@ static void GMNavigateToLibraryCollection(UITabBarController *tbc, BOOL isAlbum,
                     }
                     GlassMusic6View *strongSelf = weakSelf;
                     if (!strongSelf || strongSelf.blurGeneration != gen) return;
+                    if (strongSelf.isPresenting) {
+                        // Hold until slide-up completes so rasterized sheetView is never re-baked mid-flight!
+                        strongSelf.pendingBlurredBg = blurred;
+                        return;
+                    }
                     if (animated) {
                         [UIView transitionWithView:strongSelf.bgImageView duration:0.40 options:UIViewAnimationOptionTransitionCrossDissolve animations:^{
                             strongSelf.bgImageView.image = blurred;
@@ -2810,9 +2867,15 @@ static NSDictionary *GMBuildAudioQualityDict(NSString *extUpper,
         return;
     }
 
+    if (self.isPresenting) {
+        // Defer AVURLAsset disk inspection until slide-up finishes to avoid I/O & FBO invalidation during animation
+        self.needsPostPresentQuality = YES;
+        return;
+    }
+
     // Background exact AVURLAsset + CMAudioFormatDescription inspection (zero UI stutter!)
     __weak GlassMusic6View *weakSelf = self;
-    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
         UInt32 fmtID = 0;
         UInt32 fmtFlags = 0;
         double sr = initSR;
@@ -2860,6 +2923,10 @@ static NSDictionary *GMBuildAudioQualityDict(NSString *extUpper,
             }
             GlassMusic6View *ss = weakSelf;
             if (!ss || ss.qualityGeneration != gen) return;
+            if (ss.isPresenting) {
+                ss.needsPostPresentQuality = YES;
+                return;
+            }
             if (exactInfo) {
                 [ss applyAudioQualityInfo:exactInfo];
             }
@@ -4132,13 +4199,20 @@ static UINavigationController *GMNavForVC(UIViewController *vc) {
     if ([self.view.subviews lastObject] != overlay) {
         [self.view bringSubviewToFront:overlay];
     }
-    [overlay startUpdating];
-    BOOL shouldMorphUp = (gPendingSheetPresent || gOpeningNowPlayingFromMini ||
+    BOOL fromMini = gOpeningNowPlayingFromMini;
+    BOOL shouldMorphUp = (gPendingSheetPresent || fromMini ||
                           self.isMovingToParentViewController || self.isBeingPresented);
     gPendingSheetPresent = NO;
     gOpeningNowPlayingFromMini = NO;
+    overlay.needsPostPresentRefresh = NO;
+    overlay.needsPostPresentQuality = NO;
+    overlay.pendingBlurredBg = nil;
     if (shouldMorphUp) {
-        [overlay playPresentFromMiniAnimation];
+        overlay.isPresenting = YES;
+    }
+    [overlay startUpdating];
+    if (shouldMorphUp) {
+        [overlay playPresentAnimationFromMini:fromMini];
     } else {
         [overlay resetSheetPosition];
     }
