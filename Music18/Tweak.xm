@@ -703,9 +703,9 @@ static void GMCaptureLibraryBackdropFromWindow(UIWindow *win) {
         mini.hidden = YES;
     }
 
-    // 0.5x opaque capture: 4x faster (<4ms on A5) & 4x less RAM (~147KB) -> zero tap-to-frame-0 hitch!
+    // Native Retina opaque capture: 100% crisp behind sliding sheet (released immediately in viewDidDisappear)
     CGSize capSize = CGSizeMake(win.bounds.size.width, win.bounds.size.height - statusH);
-    UIGraphicsBeginImageContextWithOptions(capSize, YES, 0.5f);
+    UIGraphicsBeginImageContextWithOptions(capSize, YES, 0.0f);
     CGContextRef ctx = UIGraphicsGetCurrentContext();
     if (ctx) {
         CGContextTranslateCTM(ctx, 0.0f, -statusH);
