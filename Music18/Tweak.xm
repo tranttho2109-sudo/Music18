@@ -7362,9 +7362,13 @@ static void GMStyleStandardTableCell(UITableViewCell *cell) {
     static Class sMediaCellCls = Nil;
     if (!sMediaCellCls) sMediaCellCls = NSClassFromString(@"IUMediaTableCell");
     if (sMediaCellCls && [self isKindOfClass:sMediaCellCls]) return;
-    if ([self.contentView viewWithTag:kGlassSongRowTag] != nil) {
+    UIView *songRow = [self.contentView viewWithTag:kGlassSongRowTag];
+    if (songRow != nil) {
         GMEnsureCellEdgeMasks(self, NO);
         GMDarkenCellSeparators(self);
+        if (!CGRectEqualToRect(songRow.frame, self.contentView.bounds)) {
+            songRow.frame = self.contentView.bounds;
+        }
         return;
     }
     
@@ -8692,7 +8696,8 @@ static MPMediaPlaylist *GMMatchingPlaylistForVC(UIViewController *vc) {
         cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:kCellID];
         cell.backgroundColor = [UIColor blackColor];
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
-        GlassSongRowView *row = [[GlassSongRowView alloc] initWithFrame:CGRectMake(0.0f, 0.0f, tableView.bounds.size.width, 54.0f)];
+        cell.clipsToBounds = YES;
+        GlassSongRowView *row = [[GlassSongRowView alloc] initWithFrame:cell.contentView.bounds];
         [cell.contentView addSubview:row];
     }
     GlassSongRowView *row = (GlassSongRowView *)[cell.contentView viewWithTag:kGlassSongRowTag];
